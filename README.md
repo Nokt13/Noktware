@@ -38,3 +38,7 @@ Launch the game normally through Steam. Once in-game, press **F6** to open or cl
 - Check `BepInEx\LogOutput.log` for startup errors. The log should show that the spawn menu loaded.
 - If the game updated and the plugin stopped loading, verify BepInEx is still functioning and that the installed BepInEx build matches the game's IL2CPP runtime. Game updates can change interop assemblies and may require a compatible plugin rebuild.
 - To remove the plugin, close the game and delete `BepInEx\plugins\ExpeditionSpawnMenu.dll`.
+
+
+
+## NOTE WHEN UPDATES ARE RELEASED I WILL CHOSE WHETHER OR NOT TO UPDATE
