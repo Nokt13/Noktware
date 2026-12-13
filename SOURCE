@@ -1,0 +1,1454 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Globalization;
+using AG.HealthSystem;
+using AG.Enemies;
+using AG.Inventories;
+using AG.Items;
+using AG.Items.Weapons;
+using AG.Items.Equipables;
+using AG.Items.Attire;
+using AG.Items.Blueprints;
+using AG.StateMachine.Players;
+using AG.Skills;
+using AG.Tasks;
+using AG.Environment.Loot;
+using AG.Pawns.Components;
+using AG.Basecamp;
+using BepInEx;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Configuration;
+using Il2CppInterop.Runtime.Injection;
+using UnityEngine;
+using UnityEngine.Localization;
+using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+
+namespace ExpeditionSpawnMenu;
+
+[BepInPlugin("codex.expedition.spawnmenu", "Expedition Spawn Menu", "1.0.0")]
+[BepInProcess("Expedition Into Darkness.exe")]
+public sealed class Plugin : BasePlugin
+{
+    internal static ConfigEntry<string> RarityOverrideConfig;
+
+    public override void Load()
+    {
+        RarityOverrideConfig = Config.Bind("NoktWare", "ItemRarityOverrides", "", "Per-item rarity overrides used by NoktWare.");
+        SpawnMenu.LoadRarityOverrides(RarityOverrideConfig.Value);
+        ClassInjector.RegisterTypeInIl2Cpp<SpawnMenu>();
+        var host = new GameObject("ExpeditionSpawnMenu");
+        UnityEngine.Object.DontDestroyOnLoad(host);
+        host.AddComponent<SpawnMenu>();
+        new Harmony("codex.expedition.spawnmenu").PatchAll();
+        Log.LogInfo("Spawn menu loaded. Press F6 to open it.");
+    }
+}
+
+public sealed class SpawnMenu : MonoBehaviour
+{
+    public static bool UnlimitedBowAmmoEnabled { get; private set; }
+    public static bool NoFallDamageEnabled { get; private set; }
+    private static readonly Dictionary<string, IItem.RarityID> RarityOverrides = new(StringComparer.Ordinal);
+
+    internal static void LoadRarityOverrides(string serialized)
+    {
+        RarityOverrides.Clear();
+        if (string.IsNullOrWhiteSpace(serialized))
+            return;
+        foreach (string entry in serialized.Split(';'))
+        {
+            int separator = entry.LastIndexOf('=');
+            if (separator <= 0 ||
+                !int.TryParse(entry.Substring(separator + 1), out int rarity) ||
+                rarity < 0 || rarity > 4)
+                continue;
+            string id = entry.Substring(0, separator);
+            if (!string.IsNullOrWhiteSpace(id))
+                RarityOverrides[id] = (IItem.RarityID)rarity;
+        }
+    }
+
+    private static void SetRarityOverride(string id, IItem.RarityID rarity)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return;
+        RarityOverrides[id] = rarity;
+        if (Plugin.RarityOverrideConfig != null)
+        {
+            Plugin.RarityOverrideConfig.Value = string.Join(";", RarityOverrides
+                .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => pair.Key + "=" + (int)pair.Value));
+        }
+    }
+
+    internal static bool TryGetRarityOverride(string id, out IItem.RarityID rarity)
+    {
+        return RarityOverrides.TryGetValue(id ?? string.Empty, out rarity);
+    }
+
+    public SpawnMenu(IntPtr ptr) : base(ptr) { }
+
+    private bool open;
+    private string filter = "";
+    private int itemCategory;
+    private string amountText = "1";
+    private string status = "Press F6 to open the item spawner.";
+    private Vector2 scroll;
+    private Rect window = new Rect(24, 24, 520, 680);
+    private static readonly int[] SpawnAmountPresets = { 1, 5, 10, 25, 100 };
+    private static readonly int[] XpPresets = { 250, 1000, 5000 };
+    private static readonly int[] ReputationPresets = { 0, 100, 500, 1000 };
+    private readonly List<CatalogItem> catalogItems = new();
+    private readonly List<Contact> contacts = new();
+    private bool catalogLoaded;
+    private GUISkin neonSkin;
+    private Texture2D panelTexture;
+    private Texture2D buttonTexture;
+    private Texture2D buttonHoverTexture;
+    private Texture2D buttonActiveTexture;
+    private Texture2D borderTexture;
+    private bool unlimitedHealth;
+    private bool unlimitedStamina;
+    private bool unlimitedBowAmmo;
+    private bool noFallDamage;
+    private bool showQuickActions;
+    private bool enemyEsp;
+    private bool espBones = true;
+    private bool espBoxes;
+    private bool espNames = true;
+    private bool espDistance = true;
+    private bool espHealth = true;
+    private bool lootEsp;
+    private bool lootStorage = true;
+    private bool lootCorpses = true;
+    private bool lootContainers = true;
+    private bool lootTableDrops = true;
+    private bool lootItemDrops = true;
+    private bool lootMarkers;
+    private float espMaxDistance = 100f;
+    private PlayerVitalController cachedVitals;
+    private float nextVitalsScan;
+    private readonly HashSet<int> seenEnemyIds = new();
+    private readonly HashSet<int> seenLootIds = new();
+    private readonly List<int> staleEnemyIds = new();
+    private float nextEnemyEspRefresh;
+    private float nextLootEspRefresh;
+    private int lootScanIndex;
+    private readonly List<EnemyEspTarget> enemyEspTargets = new();
+    private readonly Dictionary<int, EnemyEspTarget> enemyEspCache = new();
+    private readonly List<LootEspTarget> lootEspTargets = new();
+    private AudioSource menuAudioSource;
+    private AudioClip menuOpenClip;
+    private Vector2 stashScroll;
+    private IItem selectedStashItem;
+    private IItem.RarityID targetRarity = IItem.RarityID.Legendary;
+    private bool showStashTools;
+    private string renameText = "";
+    private string xpText = "250";
+    private int contactIndex;
+    private string reputationText = "100";
+
+    private sealed class CatalogItem
+    {
+        public ItemTemplate Template;
+        public string Name;
+        public bool FullWeapon;
+        public bool Armor;
+        public bool WeaponPart;
+    }
+    private sealed class EnemyEspTarget
+    {
+        public Pawn Pawn;
+        public PawnVitalController Vital;
+        public string Name;
+        public readonly List<BoneLink> BoneLinks = new();
+        public bool BonesBuilt;
+    }
+
+    private struct BoneLink
+    {
+        public Transform Parent;
+        public Transform Child;
+    }
+
+    internal enum LootEspCategory
+    {
+        Chest,
+        Container,
+        Corpse,
+        Lootable,
+        LootDrop,
+        SingleItem,
+        WorldMarker
+    }
+
+    private sealed class LootEspTarget
+    {
+        public Component Component;
+        public string Label;
+        public LootEspCategory Category;
+    }
+
+    private void Start()
+    {
+        try
+        {
+            menuAudioSource = gameObject.AddComponent<AudioSource>();
+            menuAudioSource.playOnAwake = false;
+            menuAudioSource.spatialBlend = 0f;
+            menuAudioSource.volume = 0.35f;
+
+            const int sampleRate = 44100;
+            const int sampleCount = 8820;
+            menuOpenClip = AudioClip.Create("NoktWare Menu Open", sampleCount, 1, sampleRate, false);
+            var samples = new float[sampleCount];
+            for (int i = 0; i < sampleCount; i++)
+            {
+                float t = i / (float)sampleRate;
+                float envelope = Mathf.Exp(-t * 18f);
+                float sweep = 520f + 720f * Mathf.Clamp01(t / 0.2f);
+                samples[i] = Mathf.Sin(2f * Mathf.PI * sweep * t) * envelope * 0.22f;
+            }
+            menuOpenClip.SetData(samples, 0);
+        }
+        catch (Exception ex)
+        {
+            PluginLog(ex);
+        }
+    }
+
+    private void Update()
+    {
+        if (Input.GetKeyDown(KeyCode.F6))
+        {
+            open = !open;
+            if (open && !catalogLoaded)
+                LoadCatalog();
+            if (open)
+                PlayMenuOpenSound();
+        }
+
+        if (unlimitedHealth || unlimitedStamina)
+            MaintainVitals();
+        if (enemyEsp && Time.unscaledTime >= nextEnemyEspRefresh)
+        {
+            RefreshEnemyTargets();
+            nextEnemyEspRefresh = Time.unscaledTime + 0.75f;
+        }
+        else if (!enemyEsp)
+        {
+            enemyEspTargets.Clear();
+            enemyEspCache.Clear();
+        }
+
+        if (lootEsp && Time.unscaledTime >= nextLootEspRefresh)
+        {
+            RefreshLootCategory();
+            nextLootEspRefresh = Time.unscaledTime + 0.15f;
+        }
+        else if (!lootEsp)
+            lootEspTargets.Clear();
+    }
+
+    private void PlayMenuOpenSound()
+    {
+        if (menuAudioSource != null && menuOpenClip != null)
+            menuAudioSource.PlayOneShot(menuOpenClip);
+    }
+
+    private void OnGUI()
+    {
+        EnsureNeonTheme();
+        GUISkin originalSkin = GUI.skin;
+        try
+        {
+            GUI.skin = neonSkin;
+            if (Event.current.type == EventType.Repaint)
+            {
+                if (enemyEsp)
+                    DrawEnemyEsp();
+                if (lootEsp)
+                    DrawLootEsp();
+            }
+            if (open)
+            {
+                window = GUI.Window(731642, window, (GUI.WindowFunction)DrawWindow, "NoktWare V2");
+                if (Event.current.type == EventType.Repaint)
+                    DrawAnimatedBorder(window);
+            }
+        }
+        finally
+        {
+            GUI.skin = originalSkin;
+        }
+    }
+
+    private void EnsureNeonTheme()
+    {
+        if (neonSkin != null)
+            return;
+
+        neonSkin = UnityEngine.Object.Instantiate(GUI.skin);
+        neonSkin.name = "Expedition Neon Skin";
+        panelTexture = MakeTexture(new Color(0.025f, 0.045f, 0.085f, 0.98f));
+        buttonTexture = MakeTexture(new Color(0.035f, 0.12f, 0.18f, 1f));
+        buttonHoverTexture = MakeTexture(new Color(0.04f, 0.32f, 0.4f, 1f));
+        buttonActiveTexture = MakeTexture(new Color(0.32f, 0.08f, 0.3f, 1f));
+        borderTexture = MakeTexture(Color.white);
+
+        neonSkin.window.normal.background = panelTexture;
+        neonSkin.window.onNormal.background = panelTexture;
+        neonSkin.window.normal.textColor = new Color(0.22f, 0.95f, 1f);
+        neonSkin.box.normal.background = panelTexture;
+        neonSkin.box.normal.textColor = new Color(0.55f, 0.86f, 0.96f);
+        neonSkin.label.normal.textColor = new Color(0.72f, 0.9f, 1f);
+        neonSkin.button.normal.background = buttonTexture;
+        neonSkin.button.hover.background = buttonHoverTexture;
+        neonSkin.button.active.background = buttonActiveTexture;
+        neonSkin.button.normal.textColor = new Color(0.34f, 0.98f, 1f);
+        neonSkin.button.hover.textColor = Color.white;
+        neonSkin.button.active.textColor = new Color(1f, 0.55f, 0.92f);
+        neonSkin.textField.normal.background = buttonTexture;
+        neonSkin.textField.focused.background = buttonHoverTexture;
+        neonSkin.textField.normal.textColor = Color.white;
+        neonSkin.textField.focused.textColor = Color.white;
+        neonSkin.toggle.normal.textColor = new Color(0.72f, 0.9f, 1f);
+        neonSkin.toggle.onNormal.textColor = new Color(0.36f, 1f, 0.82f);
+        neonSkin.toggle.hover.textColor = Color.white;
+        neonSkin.scrollView.normal.background = panelTexture;
+    }
+
+    private static Texture2D MakeTexture(Color color)
+    {
+        var texture = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        texture.hideFlags = HideFlags.HideAndDontSave;
+        texture.filterMode = FilterMode.Point;
+        texture.SetPixel(0, 0, color);
+        texture.Apply();
+        return texture;
+    }
+
+    private void DrawAnimatedBorder(Rect rect)
+    {
+        if (borderTexture == null)
+            return;
+
+        float pulse = 0.68f + 0.22f * Mathf.Sin(Time.unscaledTime * 2.4f);
+        float thickness = 2f;
+        Color previous = GUI.color;
+        GUI.color = new Color(0.02f, 0.78f, 0.98f, pulse);
+        GUI.DrawTexture(new Rect(rect.x, rect.y, rect.width, thickness), borderTexture);
+        GUI.DrawTexture(new Rect(rect.x, rect.yMax - thickness, rect.width, thickness), borderTexture);
+        GUI.DrawTexture(new Rect(rect.x, rect.y, thickness, rect.height), borderTexture);
+        GUI.DrawTexture(new Rect(rect.xMax - thickness, rect.y, thickness, rect.height), borderTexture);
+
+        float travel = Mathf.Repeat(Time.unscaledTime * 0.42f, 1f);
+        float segment = 0.16f;
+        GUI.color = new Color(0.45f, 1f, 1f, 0.95f);
+        DrawBorderHighlight(rect, travel, segment, thickness);
+        DrawBorderHighlight(rect, Mathf.Repeat(travel + 0.5f, 1f), segment, thickness);
+        GUI.color = previous;
+    }
+
+    private void DrawBorderHighlight(Rect rect, float position, float length, float thickness)
+    {
+        if (position < 0.25f)
+        {
+            float t = position / 0.25f;
+            GUI.DrawTexture(new Rect(rect.x + t * rect.width, rect.y, rect.width * length, thickness), borderTexture);
+        }
+        else if (position < 0.5f)
+        {
+            float t = (position - 0.25f) / 0.25f;
+            GUI.DrawTexture(new Rect(rect.xMax - thickness, rect.y + t * rect.height, thickness, rect.height * length), borderTexture);
+        }
+        else if (position < 0.75f)
+        {
+            float t = (position - 0.5f) / 0.25f;
+            GUI.DrawTexture(new Rect(rect.xMax - t * rect.width - rect.width * length, rect.yMax - thickness, rect.width * length, thickness), borderTexture);
+        }
+        else
+        {
+            float t = (position - 0.75f) / 0.25f;
+            GUI.DrawTexture(new Rect(rect.x, rect.yMax - t * rect.height - rect.height * length, thickness, rect.height * length), borderTexture);
+        }
+    }
+
+    private void DrawWindow(int id)
+    {
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("SEARCH", GUILayout.Width(64));
+        filter = GUILayout.TextField(filter);
+        if (GUILayout.Button("REFRESH", GUILayout.Width(76)))
+            LoadCatalog();
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal("box");
+        if (GUILayout.Button(itemCategory == 0 ? "ALL ITEMS  ✓" : "ALL ITEMS")) itemCategory = 0;
+        if (GUILayout.Button(itemCategory == 1 ? "FULL WEAPONS  ✓" : "FULL WEAPONS")) itemCategory = 1;
+        GUILayout.EndHorizontal();
+        GUILayout.BeginHorizontal("box");
+        if (GUILayout.Button(itemCategory == 2 ? "ARMOR  ✓" : "ARMOR")) itemCategory = 2;
+        if (GUILayout.Button(itemCategory == 3 ? "WEAPON PARTS  ✓" : "WEAPON PARTS")) itemCategory = 3;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal("box");
+        unlimitedHealth = GUILayout.Toggle(unlimitedHealth, "Unlimited health");
+        unlimitedStamina = GUILayout.Toggle(unlimitedStamina, "Unlimited stamina");
+        unlimitedBowAmmo = GUILayout.Toggle(unlimitedBowAmmo, "Unlimited bow ammo");
+        UnlimitedBowAmmoEnabled = unlimitedBowAmmo;
+        GUILayout.EndHorizontal();
+        noFallDamage = GUILayout.Toggle(noFallDamage, "No fall damage");
+        NoFallDamageEnabled = noFallDamage;
+
+        if (GUILayout.Button("UNLOCK ALL DEMO SKILLS", GUILayout.Height(34)))
+            UnlockAllSkills();
+        if (GUILayout.Button("MAX BUILT CAMP UPGRADES", GUILayout.Height(32)))
+            MaxCampConstruction();
+
+        enemyEsp = GUILayout.Toggle(enemyEsp, "ENEMY ESP");
+        if (enemyEsp)
+        {
+            GUILayout.BeginHorizontal("box");
+            espBones = GUILayout.Toggle(espBones, "Bones");
+            espBoxes = GUILayout.Toggle(espBoxes, "Boxes");
+            espNames = GUILayout.Toggle(espNames, "Names");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal("box");
+            espHealth = GUILayout.Toggle(espHealth, "Health");
+            espDistance = GUILayout.Toggle(espDistance, "Distance");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal("box");
+            GUILayout.Label("ESP RANGE", GUILayout.Width(82));
+            espMaxDistance = GUILayout.HorizontalSlider(espMaxDistance, 30f, 200f);
+            GUILayout.Label($"{espMaxDistance:0}m", GUILayout.Width(42));
+            GUILayout.EndHorizontal();
+        }
+
+        lootEsp = GUILayout.Toggle(lootEsp, "LOOTABLE ESP");
+        if (lootEsp)
+        {
+            GUILayout.BeginHorizontal("box");
+            lootStorage = GUILayout.Toggle(lootStorage, "Chests");
+            lootCorpses = GUILayout.Toggle(lootCorpses, "Corpses");
+            lootContainers = GUILayout.Toggle(lootContainers, "Containers");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal("box");
+            lootTableDrops = GUILayout.Toggle(lootTableDrops, "Loot drops");
+            lootItemDrops = GUILayout.Toggle(lootItemDrops, "Single items");
+            lootMarkers = GUILayout.Toggle(lootMarkers, "World markers");
+            GUILayout.EndHorizontal();
+        }
+
+        GUILayout.BeginHorizontal("box");
+        GUILayout.Label("TRADER REP", GUILayout.Width(96));
+        if (contacts.Count > 0)
+        {
+            if (GUILayout.Button("<", GUILayout.Width(28)))
+                contactIndex = (contactIndex - 1 + contacts.Count) % contacts.Count;
+            GUILayout.Label(ContactName(contacts[contactIndex]), GUILayout.Width(145));
+            if (GUILayout.Button(">", GUILayout.Width(28)))
+                contactIndex = (contactIndex + 1) % contacts.Count;
+            reputationText = GUILayout.TextField(reputationText, GUILayout.Width(64));
+            if (GUILayout.Button("Set", GUILayout.Width(44)))
+                SetReputation();
+        }
+        else
+            GUILayout.Label("No traders loaded yet.");
+        GUILayout.EndHorizontal();
+
+        showStashTools = GUILayout.Toggle(showStashTools, "STASH ITEM TOOLKIT  //  " + (showStashTools ? "HIDE" : "OPEN"));
+        if (showStashTools)
+            DrawStashTools();
+
+        GUILayout.BeginHorizontal("box");
+        GUILayout.Label("XP", GUILayout.Width(34));
+        xpText = GUILayout.TextField(xpText, GUILayout.Width(90));
+        if (GUILayout.Button("Add XP", GUILayout.Width(82)))
+            AddExperience();
+        GUILayout.Label("Current: " + (Stash.SkillState == null ? "—" : Stash.SkillState.Experience.ToString()));
+        GUILayout.EndHorizontal();
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("COUNT", GUILayout.Width(64));
+        amountText = GUILayout.TextField(amountText, GUILayout.Width(70));
+        GUILayout.Label("Choose an item, then add it to your inventory.");
+        GUILayout.EndHorizontal();
+
+        showQuickActions = GUILayout.Toggle(showQuickActions, "QUICK ACTIONS");
+        if (showQuickActions)
+        {
+            GUILayout.BeginHorizontal("box");
+            GUILayout.Label("COUNT", GUILayout.Width(54));
+            foreach (int amount in SpawnAmountPresets)
+                if (GUILayout.Button(amount.ToString(), GUILayout.Width(48)))
+                    amountText = amount.ToString();
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal("box");
+            GUILayout.Label("XP +", GUILayout.Width(54));
+            foreach (int amount in XpPresets)
+                if (GUILayout.Button(amount.ToString(), GUILayout.Width(74)))
+                {
+                    xpText = amount.ToString();
+                    AddExperience();
+                }
+            if (GUILayout.Button("REFILL VITALS", GUILayout.Width(112)))
+                RefillVitalsNow();
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal("box");
+            GUILayout.Label("REP", GUILayout.Width(54));
+            foreach (int reputation in ReputationPresets)
+                if (GUILayout.Button(reputation.ToString(CultureInfo.InvariantCulture), GUILayout.Width(66)))
+                    SetReputationPreset(reputation);
+            GUILayout.EndHorizontal();
+        }
+
+        GUILayout.Label(status, GUILayout.Height(30));
+        scroll = GUILayout.BeginScrollView(scroll, GUILayout.ExpandHeight(true));
+        int visibleTemplates = 0;
+        foreach (CatalogItem entry in catalogItems)
+        {
+            if (itemCategory == 1 && !entry.FullWeapon ||
+                itemCategory == 2 && !entry.Armor ||
+                itemCategory == 3 && !entry.WeaponPart)
+                continue;
+            if (!string.IsNullOrWhiteSpace(filter) && entry.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
+
+            visibleTemplates++;
+            GUILayout.BeginHorizontal("box");
+            GUILayout.Label(entry.Name, GUILayout.ExpandWidth(true));
+            if (GUILayout.Button("Spawn", GUILayout.Width(72)))
+                Spawn(entry.Template);
+            GUILayout.EndHorizontal();
+        }
+        if (visibleTemplates == 0)
+            GUILayout.Label("No matching loaded templates. Press REFRESH after entering the game world.");
+        GUILayout.EndScrollView();
+        GUI.DragWindow(new Rect(0, 0, 10000, 24));
+    }
+    private void DrawStashTools()
+    {
+        Inventory inventory = Stash.Inventory;
+        if (inventory == null || inventory.Slots == null)
+        {
+            GUILayout.Label("Stash inventory is not available.");
+            return;
+        }
+
+        stashScroll = GUILayout.BeginScrollView(stashScroll, GUILayout.Height(120));
+        foreach (InventorySlot slot in inventory.Slots)
+        {
+            if (slot == null || !slot.IsOrigin || slot.Stack == null || slot.Stack.Item == null)
+                continue;
+            IItem item = slot.Stack.Item;
+            string itemName = DisplayName(item);
+            GUILayout.BeginHorizontal("box");
+            bool isSelected = selectedStashItem != null && selectedStashItem.ID == item.ID;
+            if (GUILayout.Toggle(isSelected, itemName + "  x" + slot.Stack.Count, "Button"))
+                selectedStashItem = item;
+            GUILayout.Label(item.Rarity.ToString(), GUILayout.Width(80));
+            GUILayout.EndHorizontal();
+        }
+        GUILayout.EndScrollView();
+
+        GUILayout.BeginHorizontal("box");
+        GUILayout.Label("Target rarity", GUILayout.Width(92));
+        if (GUILayout.Button("<", GUILayout.Width(28)))
+            targetRarity = (IItem.RarityID)(((int)targetRarity + 4) % 5);
+        GUILayout.Label(targetRarity.ToString(), GUILayout.Width(90));
+        if (GUILayout.Button(">", GUILayout.Width(28)))
+            targetRarity = (IItem.RarityID)(((int)targetRarity + 1) % 5);
+        if (GUILayout.Button("Improve", GUILayout.Width(86)))
+            ImproveSelectedRarity();
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal("box");
+        GUILayout.Label("Weapon name", GUILayout.Width(92));
+        renameText = GUILayout.TextField(renameText);
+        if (GUILayout.Button("Rename", GUILayout.Width(72)))
+            RenameSelectedWeapon();
+        GUILayout.EndHorizontal();
+    }
+
+    private void ImproveSelectedRarity()
+    {
+        try
+        {
+            if (selectedStashItem == null)
+            {
+                status = "Select an item from the stash first.";
+                return;
+            }
+            var random = new Il2CppSystem.Random();
+            int changedProperties = RerollCustomizations(selectedStashItem, random, targetRarity, new HashSet<string>(StringComparer.Ordinal));
+            ApplyRarityOverrideTree(selectedStashItem, targetRarity, new HashSet<string>(StringComparer.Ordinal));
+            status = changedProperties > 0
+                ? "Set selected item and its parts to " + selectedStashItem.Rarity + " rarity; rerolled " + changedProperties + " customizable part(s)."
+                : "Set selected item to " + selectedStashItem.Rarity + " rarity. It has no rarity-based customization parts.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not improve item rarity. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private static void ApplyRarityOverrideTree(IItem item, IItem.RarityID rarity, HashSet<string> visited)
+    {
+        if (item == null)
+            return;
+        string id = item.ID ?? string.Empty;
+        if (!visited.Add(id))
+            return;
+        SetRarityOverride(id, rarity);
+        IConfigurableItem configurable = item.TryCast<IConfigurableItem>();
+        if (configurable == null || configurable.Children == null)
+            return;
+        foreach (IItem child in configurable.Children)
+            ApplyRarityOverrideTree(child, rarity, visited);
+    }
+
+    private static int RerollCustomizations(IItem item, Il2CppSystem.Random random, IItem.RarityID maximumRarity, HashSet<string> visited)
+    {
+        if (item == null || !visited.Add(item.ID ?? string.Empty))
+            return 0;
+        int changed = 0;
+        ICustomizeable customizable = item.TryCast<ICustomizeable>();
+        if (customizable != null)
+        {
+            customizable.RandomizeByRarity(random, maximumRarity);
+            changed++;
+        }
+        IConfigurableItem configurable = item.TryCast<IConfigurableItem>();
+        if (configurable != null && configurable.Children != null)
+        {
+            foreach (IItem child in configurable.Children)
+                changed += RerollCustomizations(child, random, maximumRarity, visited);
+        }
+        return changed;
+    }
+
+    private void RenameSelectedWeapon()
+    {
+        try
+        {
+            if (selectedStashItem == null)
+            {
+                status = "Select a weapon from the stash first.";
+                return;
+            }
+            IWeapon weapon = selectedStashItem.TryCast<IWeapon>();
+            IRenameable renameable = selectedStashItem.TryCast<IRenameable>();
+            if (weapon == null || renameable == null)
+            {
+                status = "The selected item does not support weapon renaming.";
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(renameText))
+            {
+                status = "Enter a weapon name first.";
+                return;
+            }
+            LocalizedString currentName = renameable.GetLocalizedString();
+            if (currentName == null)
+                currentName = selectedStashItem.Name;
+            if (!renameable.Set(renameText.Trim(), currentName))
+            {
+                status = "This weapon does not support renaming.";
+                return;
+            }
+            renameText = renameText.Trim();
+            status = "Renamed weapon to " + renameText + ".";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not rename weapon. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private void AddExperience()
+    {
+        if (!int.TryParse(xpText, out int amount) || amount < 1 || amount > 100000)
+        {
+            status = "Enter an XP amount from 1 to 100000.";
+            return;
+        }
+        try
+        {
+            SkillState state = Stash.SkillState;
+            if (state == null)
+            {
+                status = "Character XP data is not available yet.";
+                return;
+            }
+            state.Change(amount);
+            status = "Added " + amount + " XP.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not add XP. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private void MaxCampConstruction()
+    {
+        try
+        {
+            Camp camp = Stash.Camp;
+            if (camp == null)
+            {
+                status = "Camp construction data is not available yet.";
+                return;
+            }
+
+            if (camp.Buildings == null || camp.Buildings.Count == 0)
+            {
+                status = "No completed camp buildings are available to upgrade.";
+                return;
+            }
+
+            // Snapshot the existing camp list before calling game methods that may update it.
+            var built = new List<BuildingTemplate>();
+            foreach (BuildingTemplate building in camp.Buildings)
+            {
+                if (building != null)
+                    built.Add(building);
+            }
+
+            int upgraded = 0;
+            foreach (BuildingTemplate existing in built)
+            {
+                BuildingTemplate latest = FindLatestUpgradeSafely(existing);
+                if (latest == null || latest.GetInstanceID() == existing.GetInstanceID() || camp.Contains(latest))
+                    continue;
+
+                // Let Camp.Add maintain its own state; never edit Camp.Buildings directly.
+                camp.Add(latest);
+                upgraded++;
+            }
+
+            status = upgraded == 0
+                ? "All completed camp buildings are already at their maximum upgrade."
+                : $"Added {upgraded} maximum camp upgrade(s).";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not max camp construction. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+    private static BuildingTemplate FindLatestUpgradeSafely(BuildingTemplate template)
+    {
+        var visited = new HashSet<int>();
+        BuildingTemplate current = template;
+        for (int step = 0; current != null && step < 32; step++)
+        {
+            if (!visited.Add(current.GetInstanceID()))
+                break;
+            BuildingTemplate next = current.Upgrade;
+            if (next == null || visited.Contains(next.GetInstanceID()))
+                break;
+            current = next;
+        }
+        return current;
+    }
+
+    private void LoadCatalog()
+    {
+        try
+        {
+            catalogItems.Clear();
+            foreach (ItemTemplate template in Resources.FindObjectsOfTypeAll<ItemTemplate>())
+            {
+                if (template == null)
+                    continue;
+                catalogItems.Add(new CatalogItem
+                {
+                    Template = template,
+                    Name = DisplayName(template),
+                    FullWeapon = IsFullWeaponTemplate(template),
+                    Armor = IsArmorTemplate(template),
+                    WeaponPart = template is WeaponComponentTemplate
+                });
+            }
+            catalogItems.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            contacts.Clear();
+            foreach (var contact in Resources.FindObjectsOfTypeAll<Contact>())
+            {
+                if (contact != null)
+                    contacts.Add(contact);
+            }
+            contacts.Sort((a, b) => string.Compare(ContactName(a), ContactName(b), StringComparison.OrdinalIgnoreCase));
+            catalogLoaded = true;
+            status = $"Loaded {catalogItems.Count} item templates and {contacts.Count} traders.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not read item catalog. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private void Spawn(ItemTemplate template)
+    {
+        try
+        {
+            if (!int.TryParse(amountText, out int amount) || amount < 1 || amount > 999)
+            {
+                status = "Enter an amount from 1 to 999.";
+                return;
+            }
+
+            Inventory inventory = Stash.Inventory;
+            if (inventory == null)
+            {
+                status = "Player inventory is not available yet.";
+                return;
+            }
+
+            IItem item = CreateItem(template);
+            int maxStack = Math.Max(1, item.MaxStackAmount);
+            int remaining = amount;
+            int inserted = 0;
+
+            while (remaining > 0)
+            {
+                int count = Math.Min(remaining, maxStack);
+                var stack = new ItemStack(item.Copy(false), count, false);
+                ItemStack overflow;
+                inventory.Add(stack, out overflow, true, true, true);
+                int added = count - (overflow == null ? 0 : overflow.Count);
+                inserted += Math.Max(0, added);
+                remaining -= count;
+            }
+
+            status = inserted == amount
+                ? $"Added {inserted} × {DisplayName(template)}."
+                : $"Added {inserted} of {amount}; the rest did not fit.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not add that item. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private static IItem CreateItem(ItemTemplate template)
+    {
+        Item generated = template.FromTemplate(Guid.NewGuid().ToString("N"));
+        if (generated == null)
+            throw new InvalidOperationException($"The game's item factory could not create {template.GetType().FullName}.");
+        return new IItem(generated.Pointer);
+    }
+
+    private static bool IsFullWeaponTemplate(ItemTemplate template)
+    {
+        if (template is WeaponComponentTemplate)
+            return false;
+        if (template is GripComponentTemplate ||
+            template is RangedGripComponentTemplate ||
+            template is ConduitComponentTemplate)
+            return true;
+        return HasItemType(template, IItem.Type.Weapon) ||
+               HasItemType(template, IItem.Type.Melee) ||
+               HasItemType(template, IItem.Type.Ranged);
+    }
+
+    private static bool IsArmorTemplate(ItemTemplate template)
+    {
+        return template is AttireTemplate ||
+               template is ShieldItemTemplate ||
+               HasItemType(template, IItem.Type.Armour) ||
+               HasItemType(template, IItem.Type.Shield);
+    }
+
+    private static bool HasItemType(ItemTemplate template, IItem.Type target)
+    {
+        IItem.Type[] types = template.Types;
+        if (types == null)
+            return false;
+        foreach (IItem.Type type in types)
+            if (type == target)
+                return true;
+        return false;
+    }
+
+    private void MaintainVitals()
+    {
+        try
+        {
+            if (cachedVitals == null || !cachedVitals.gameObject.activeInHierarchy)
+            {
+                cachedVitals = null;
+                if (Time.unscaledTime < nextVitalsScan)
+                    return;
+                nextVitalsScan = Time.unscaledTime + 1f;
+                foreach (PlayerVitalController vital in Resources.FindObjectsOfTypeAll<PlayerVitalController>())
+                {
+                    if (vital != null && vital.gameObject.activeInHierarchy)
+                    {
+                        cachedVitals = vital;
+                        break;
+                    }
+                }
+            }
+
+            if (cachedVitals == null)
+                return;
+            if (unlimitedHealth)
+                cachedVitals.Set(PlayerVitalController.VitalType.Health, cachedVitals.GetMax(PlayerVitalController.VitalType.Health));
+            if (unlimitedStamina)
+                cachedVitals.Set(PlayerVitalController.VitalType.Stamina, cachedVitals.GetMax(PlayerVitalController.VitalType.Stamina));
+        }
+        catch (Exception ex)
+        {
+            cachedVitals = null;
+            nextVitalsScan = Time.unscaledTime + 2f;
+            PluginLog(ex);
+        }
+    }
+    private void RefillVitalsNow()
+    {
+        try
+        {
+            foreach (PlayerVitalController vital in Resources.FindObjectsOfTypeAll<PlayerVitalController>())
+            {
+                if (vital == null || !vital.gameObject.activeInHierarchy)
+                    continue;
+                vital.Set(PlayerVitalController.VitalType.Health, vital.GetMax(PlayerVitalController.VitalType.Health));
+                vital.Set(PlayerVitalController.VitalType.Stamina, vital.GetMax(PlayerVitalController.VitalType.Stamina));
+                status = "Health and stamina refilled.";
+                return;
+            }
+            status = "Player vitals are not available yet.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not refill player vitals. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+    private void SetReputation()
+    {
+        if (!float.TryParse(reputationText, NumberStyles.Float, CultureInfo.InvariantCulture, out float target) || target < 0)
+        {
+            status = "Enter a non-negative reputation value.";
+            return;
+        }
+        ApplyReputation(target);
+    }
+
+    private void SetReputationPreset(int target)
+    {
+        ApplyReputation(target);
+    }
+
+    private void ApplyReputation(float target)
+    {
+        if (contacts.Count == 0)
+        {
+            status = "No trader contacts are available.";
+            return;
+        }
+        try
+        {
+            History history = Stash.History;
+            Contact contact = contacts[contactIndex];
+            float current = history.GetReputation(contact);
+            history.UpdateReputation(contact, target - current);
+            status = $"Set {ContactName(contact)} reputation to {target:0.##}.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not update trader reputation. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+    private void UnlockAllSkills()
+    {
+        try
+        {
+            SkillState state = Stash.SkillState;
+            if (state == null)
+            {
+                status = "Skill data is not available yet.";
+                return;
+            }
+
+            var skills = Resources.FindObjectsOfTypeAll<SkillDefinition>()
+                .Where(skill => skill != null && skill.AvailableInDemo && skill.IsImplemented)
+                .OrderBy(skill => skill.StepsToUnlockable)
+                .ToList();
+            if (skills.Count == 0)
+            {
+                status = "No demo skills are currently loaded.";
+                return;
+            }
+
+            int unlockedLevels = 0;
+            bool madeProgress;
+            int passes = 0;
+            do
+            {
+                madeProgress = false;
+                passes++;
+                foreach (SkillDefinition skill in skills)
+                {
+                    state.Get(skill, out int level);
+                    while (level < skill.MaxLevel)
+                    {
+                        if (state.AvailableSkillpoints <= 0)
+                            state.ChangeAvailableSkillpoints(99);
+                        if (!state.CanUpgrade(skill))
+                            break;
+                        state.Upgrade(skill);
+                        level++;
+                        unlockedLevels++;
+                        madeProgress = true;
+                    }
+                }
+            } while (madeProgress && passes < skills.Count + 2);
+
+            status = $"Unlocked {unlockedLevels} skill levels across the available demo skills.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not unlock skills. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private static string DisplayName(IItem item)
+    {
+        IRenameable renameable = item == null ? null : item.TryCast<IRenameable>();
+        if (renameable != null)
+        {
+            try
+            {
+                string renamed = ResolveName(renameable.GetLocalizedString(), "");
+                if (!string.Equals(renamed, "Unknown item", StringComparison.OrdinalIgnoreCase))
+                    return renamed;
+            }
+            catch { }
+        }
+        return item == null
+            ? "Unknown item"
+            : ResolveName(item.Name, item.Template == null ? "Item" : item.Template.name);
+    }
+
+    private static string DisplayName(ItemTemplate template)
+    {
+        return ResolveName(template.Name, template.name);
+    }
+
+    private static string ContactName(Contact contact)
+    {
+        return ResolveName(contact.Name, contact.name);
+    }
+
+    private void DrawEnemyEsp()
+    {
+        Camera camera = Camera.main;
+        if (camera == null)
+            return;
+
+        try
+        {
+            foreach (EnemyEspTarget target in enemyEspTargets)
+            {
+                Pawn pawn = target.Pawn;
+                if (pawn == null || !pawn.gameObject.activeInHierarchy)
+                    continue;
+
+                Vector3 world = pawn.transform.position;
+                Vector3 center = camera.WorldToScreenPoint(world + Vector3.up);
+                if (center.z <= 0)
+                    continue;
+
+                float screenX = center.x;
+                float screenY = Screen.height - center.y;
+                float distance = Vector3.Distance(camera.transform.position, world);
+                string caption = (espNames ? target.Name : "Enemy") + (espDistance ? $"  {distance:0}m" : "");
+                Rect labelRect = new Rect(screenX - 100, screenY - 36, 200, 20);
+
+                if (espBones)
+                    DrawPawnBones(target, camera);
+                if (espBoxes)
+                {
+                    Vector3 bottom = camera.WorldToScreenPoint(world);
+                    Vector3 top = camera.WorldToScreenPoint(world + Vector3.up * 2.0f);
+                    if (bottom.z > 0 && top.z > 0)
+                    {
+                        float height = Mathf.Abs(bottom.y - top.y);
+                        float width = height * 0.42f;
+                        GUI.color = new Color(0.15f, 1f, 0.92f, 0.95f);
+                        GUI.Box(new Rect(bottom.x - width / 2f, Screen.height - top.y, width, height), GUIContent.none);
+                    }
+                }
+                if (espNames || espDistance)
+                {
+                    GUI.color = new Color(0.15f, 1f, 0.92f, 0.98f);
+                    GUI.Label(labelRect, caption);
+                }
+                if (espHealth && target.Vital != null)
+                {
+                    float hp = Mathf.Clamp01(target.Vital.CurrentHealth01);
+                    GUI.color = new Color(0.04f, 0.06f, 0.09f, 0.9f);
+                    GUI.DrawTexture(new Rect(screenX - 26, screenY - 12, 52, 5), Texture2D.whiteTexture);
+                    GUI.color = Color.Lerp(new Color(1f, 0.22f, 0.38f), new Color(0.18f, 1f, 0.63f), hp);
+                    GUI.DrawTexture(new Rect(screenX - 25, screenY - 11, 50 * hp, 3), Texture2D.whiteTexture);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            PluginLog(ex);
+        }
+        finally
+        {
+            GUI.color = Color.white;
+        }
+    }
+
+    private static void DrawPawnBones(EnemyEspTarget target, Camera camera)
+    {
+        GUI.color = new Color(0.2f, 1f, 0.9f, 0.9f);
+        foreach (BoneLink link in target.BoneLinks)
+        {
+            if (link.Parent == null || link.Child == null)
+                continue;
+            Vector3 a = camera.WorldToScreenPoint(link.Parent.position);
+            Vector3 b = camera.WorldToScreenPoint(link.Child.position);
+            if (a.z <= 0 || b.z <= 0)
+                continue;
+            DrawEspLine(new Vector2(a.x, Screen.height - a.y), new Vector2(b.x, Screen.height - b.y), 2f);
+        }
+    }
+
+    private void RefreshEnemyTargets()
+    {
+        Camera camera = Camera.main;
+        if (camera == null)
+            return;
+        Vector3 cameraPosition = camera.transform.position;
+        float maxDistanceSquared = espMaxDistance * espMaxDistance;
+
+        enemyEspTargets.Clear();
+        seenEnemyIds.Clear();
+        foreach (Pawn pawn in Pawn.Pawns)
+        {
+            if (pawn == null || !pawn.IsAlive || !pawn.gameObject.activeInHierarchy)
+                continue;
+            Vector3 offset = pawn.transform.position - cameraPosition;
+            if (offset.sqrMagnitude > maxDistanceSquared)
+                continue;
+
+            int id = pawn.GetInstanceID();
+            seenEnemyIds.Add(id);
+            if (!enemyEspCache.TryGetValue(id, out EnemyEspTarget target) || target.Pawn == null || target.Pawn != pawn)
+            {
+                target = new EnemyEspTarget
+                {
+                    Pawn = pawn,
+                    Vital = pawn.GetComponent<PawnVitalController>(),
+                    Name = pawn.Template == null ? "Enemy" : ResolveName(pawn.Template.Name, pawn.Template.Name.ToString())
+                };
+                enemyEspCache[id] = target;
+            }
+            else if (target.Vital == null)
+                target.Vital = pawn.GetComponent<PawnVitalController>();
+
+            if (espBones && !target.BonesBuilt)
+                BuildBoneLinks(target);
+            enemyEspTargets.Add(target);
+        }
+
+        staleEnemyIds.Clear();
+        foreach (int id in enemyEspCache.Keys)
+            if (!seenEnemyIds.Contains(id))
+                staleEnemyIds.Add(id);
+        foreach (int id in staleEnemyIds)
+            enemyEspCache.Remove(id);
+    }
+
+    private void RefreshLootCategory()
+    {
+        Camera camera = Camera.main;
+        if (camera == null)
+            return;
+
+        int scan = lootScanIndex++ % 7;
+        LootEspCategory category = (LootEspCategory)scan;
+        for (int i = lootEspTargets.Count - 1; i >= 0; i--)
+            if (lootEspTargets[i].Category == category)
+                lootEspTargets.RemoveAt(i);
+
+        bool enabled = category switch
+        {
+            LootEspCategory.Chest => lootStorage,
+            LootEspCategory.Container => lootStorage,
+            LootEspCategory.Corpse => lootCorpses,
+            LootEspCategory.Lootable => lootContainers,
+            LootEspCategory.LootDrop => lootTableDrops,
+            LootEspCategory.SingleItem => lootItemDrops,
+            LootEspCategory.WorldMarker => lootMarkers,
+            _ => false
+        };
+        if (!enabled)
+            return;
+
+        Vector3 cameraPosition = camera.transform.position;
+        float maxDistanceSquared = espMaxDistance * espMaxDistance;
+        seenLootIds.Clear();
+        switch (category)
+        {
+            case LootEspCategory.Chest:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<LootTableContainer>(), category, "CHEST", cameraPosition, maxDistanceSquared);
+                break;
+            case LootEspCategory.Container:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<LootContainer>(), category, "CONTAINER", cameraPosition, maxDistanceSquared);
+                break;
+            case LootEspCategory.Corpse:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<PawnLootTableContainer>(), category, "CORPSE", cameraPosition, maxDistanceSquared);
+                break;
+            case LootEspCategory.Lootable:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<LootTableItem>(), category, "LOOTABLE", cameraPosition, maxDistanceSquared);
+                break;
+            case LootEspCategory.LootDrop:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<SingleLootTableItem>(), category, "LOOT DROP", cameraPosition, maxDistanceSquared);
+                break;
+            case LootEspCategory.SingleItem:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<SingleLootItem>(), category, "ITEM", cameraPosition, maxDistanceSquared);
+                break;
+            case LootEspCategory.WorldMarker:
+                LootCacheHelpers.CacheLootObjects(this, Resources.FindObjectsOfTypeAll<LootableComponent>(), category, "LOOT MARKER", cameraPosition, maxDistanceSquared);
+                break;
+        }
+    }
+    private static void BuildBoneLinks(EnemyEspTarget target)
+    {
+        target.BoneLinks.Clear();
+        SkinnedMeshRenderer[] renderers = target.Pawn.GetComponentsInChildren<SkinnedMeshRenderer>();
+        var bones = new HashSet<Transform>();
+        if (renderers != null)
+        {
+            foreach (SkinnedMeshRenderer renderer in renderers)
+            {
+                if (renderer == null || renderer.bones == null)
+                    continue;
+                foreach (Transform bone in renderer.bones)
+                    if (bone != null)
+                        bones.Add(bone);
+            }
+        }
+        foreach (Transform bone in bones)
+        {
+            Transform parent = bone.parent;
+            if (parent != null && bones.Contains(parent))
+                target.BoneLinks.Add(new BoneLink { Parent = parent, Child = bone });
+        }
+        target.BonesBuilt = true;
+    }
+
+    private static void DrawEspLine(Vector2 start, Vector2 end, float thickness)
+    {
+        Vector2 delta = end - start;
+        float length = delta.magnitude;
+        if (length < 1f)
+            return;
+        Matrix4x4 oldMatrix = GUI.matrix;
+        GUIUtility.RotateAroundPivot(Mathf.Atan2(delta.y, delta.x) * Mathf.Rad2Deg, start);
+        GUI.DrawTexture(new Rect(start.x, start.y - thickness / 2f, length, thickness), Texture2D.whiteTexture);
+        GUI.matrix = oldMatrix;
+    }
+
+    private void DrawLootEsp()
+    {
+        Camera camera = Camera.main;
+        if (camera == null)
+            return;
+        try
+        {
+            Vector3 cameraPosition = camera.transform.position;
+            foreach (LootEspTarget target in lootEspTargets)
+            {
+                Component loot = target.Component;
+                if (loot == null || !loot.gameObject.activeInHierarchy || !IsLootCategoryEnabled(target.Category))
+                    continue;
+                Vector3 world = loot.transform.position;
+                Vector3 screen = camera.WorldToScreenPoint(world + Vector3.up * 0.5f);
+                if (screen.z <= 0)
+                    continue;
+                float distance = Vector3.Distance(cameraPosition, world);
+                GUI.color = new Color(1f, 0.72f, 0.25f, 0.98f);
+                GUI.Label(new Rect(screen.x - 85, Screen.height - screen.y - 10, 170, 20), $"{target.Label}  {distance:0}m");
+            }
+        }
+        catch (Exception ex)
+        {
+            PluginLog(ex);
+        }
+        finally
+        {
+            GUI.color = Color.white;
+        }
+    }
+
+    private bool IsLootCategoryEnabled(LootEspCategory category)
+    {
+        return category switch
+        {
+            LootEspCategory.Chest => lootStorage,
+            LootEspCategory.Container => lootStorage,
+            LootEspCategory.Corpse => lootCorpses,
+            LootEspCategory.Lootable => lootContainers,
+            LootEspCategory.LootDrop => lootTableDrops,
+            LootEspCategory.SingleItem => lootItemDrops,
+            LootEspCategory.WorldMarker => lootMarkers,
+            _ => false
+        };
+    }
+
+    internal void CacheLootObject(Component loot, LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (loot == null || !loot.gameObject.activeInHierarchy || !seenLootIds.Add(loot.gameObject.GetInstanceID()))
+            return;
+        Vector3 delta = loot.transform.position - cameraPosition;
+        if (delta.sqrMagnitude > maxDistanceSquared)
+            return;
+        lootEspTargets.Add(new LootEspTarget { Component = loot, Label = label, Category = category });
+    }
+    private static string CleanName(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "Unknown item";
+        string name = raw;
+        int separator = name.LastIndexOf('-');
+        if (separator >= 0 && separator + 1 < name.Length)
+            name = name.Substring(separator + 1).Trim();
+        separator = name.LastIndexOf('/');
+        if (separator >= 0 && separator + 1 < name.Length)
+            name = name.Substring(separator + 1).Trim();
+        name = name.Replace("_name", "", StringComparison.OrdinalIgnoreCase)
+                   .Replace('_', ' ')
+                   .Trim();
+        return CultureInfo.InvariantCulture.TextInfo.ToTitleCase(name.ToLowerInvariant());
+    }
+
+    private static string ResolveName(LocalizedString value, string fallback)
+    {
+        try
+        {
+            string localized = value.GetLocalizedString();
+            if (!string.IsNullOrWhiteSpace(localized) &&
+                !localized.Contains("TableReference", StringComparison.Ordinal) &&
+                !localized.Contains("TableEntryReference", StringComparison.Ordinal) &&
+                !localized.EndsWith("_name", StringComparison.OrdinalIgnoreCase))
+                return localized;
+        }
+        catch { }
+        return CleanName(fallback);
+    }
+
+    private static void PluginLog(Exception ex)
+    {
+        BepInEx.Logging.Logger.CreateLogSource("Expedition Spawn Menu").LogError(ex);
+    }
+}
+
+internal static class LootCacheHelpers
+{
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<LootTableContainer> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (LootTableContainer loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<LootContainer> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (LootContainer loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<PawnLootTableContainer> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (PawnLootTableContainer loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<LootTableItem> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (LootTableItem loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<SingleLootTableItem> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (SingleLootTableItem loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<SingleLootItem> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (SingleLootItem loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+
+    internal static void CacheLootObjects(SpawnMenu menu, Il2CppArrayBase<LootableComponent> objects, SpawnMenu.LootEspCategory category, string label, Vector3 cameraPosition, float maxDistanceSquared)
+    {
+        if (objects == null) return;
+        foreach (LootableComponent loot in objects) menu.CacheLootObject(loot, category, label, cameraPosition, maxDistanceSquared);
+    }
+}
+[HarmonyPatch(typeof(FallState), nameof(FallState.GetDamage))]
+internal static class NoFallDamagePatch
+{
+    private static void Postfix(ref float __result)
+    {
+        if (SpawnMenu.NoFallDamageEnabled)
+            __result = 0f;
+    }
+}
+[HarmonyPatch(typeof(Item), "get_Rarity")]
+internal static class ItemRarityOverridePatch
+{
+    private static void Postfix(Item __instance, ref IItem.RarityID __result)
+    {
+        if (__instance != null && SpawnMenu.TryGetRarityOverride(__instance.ID, out IItem.RarityID rarity))
+            __result = rarity;
+    }
+}
+
+[HarmonyPatch(typeof(MutableItem), "get_Rarity")]
+internal static class MutableItemRarityOverridePatch
+{
+    private static void Postfix(MutableItem __instance, ref IItem.RarityID __result)
+    {
+        if (__instance != null && SpawnMenu.TryGetRarityOverride(__instance.ID, out IItem.RarityID rarity))
+            __result = rarity;
+    }
+}
+
+[HarmonyPatch(typeof(Blueprint), "get_Rarity")]
+internal static class BlueprintRarityOverridePatch
+{
+    private static void Postfix(Blueprint __instance, ref IItem.RarityID __result)
+    {
+        if (__instance != null && SpawnMenu.TryGetRarityOverride(__instance.ID, out IItem.RarityID rarity))
+            __result = rarity;
+    }
+}
+
+[HarmonyPatch(typeof(RangedAttackState), "DecrementAmmunition")]
+internal static class BowAmmoPatch
+{
+    private static bool Prefix() => !SpawnMenu.UnlimitedBowAmmoEnabled;
+}
