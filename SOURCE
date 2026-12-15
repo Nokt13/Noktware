@@ -7,6 +7,7 @@ using AG.HealthSystem;
 using AG.Enemies;
 using AG.Inventories;
 using AG.Items;
+using AG.Items.Crafting;
 using AG.Items.Weapons;
 using AG.Items.Equipables;
 using AG.Items.Attire;
@@ -23,6 +24,7 @@ using BepInEx.Configuration;
 using Il2CppInterop.Runtime.Injection;
 using UnityEngine;
 using UnityEngine.Localization;
+using AG.UI.Crafting;
 using HarmonyLib;
 using Il2CppInterop.Runtime.InteropTypes;
 using Il2CppInterop.Runtime.InteropTypes.Arrays;
@@ -52,6 +54,8 @@ public sealed class SpawnMenu : MonoBehaviour
 {
     public static bool UnlimitedBowAmmoEnabled { get; private set; }
     public static bool NoFallDamageEnabled { get; private set; }
+    public static bool FreeCraftingMaterialsEnabled { get; private set; }
+    public static bool AllCraftingRecipesUnlocked { get; private set; }
     private static readonly Dictionary<string, IItem.RarityID> RarityOverrides = new(StringComparer.Ordinal);
 
     internal static void LoadRarityOverrides(string serialized)
@@ -98,25 +102,40 @@ public sealed class SpawnMenu : MonoBehaviour
     private string amountText = "1";
     private string status = "Press F6 to open the item spawner.";
     private Vector2 scroll;
-    private Rect window = new Rect(24, 24, 520, 680);
+    private Rect window = new Rect(24, 24, 660, 760);
     private static readonly int[] SpawnAmountPresets = { 1, 5, 10, 25, 100 };
     private static readonly int[] XpPresets = { 250, 1000, 5000 };
     private static readonly int[] ReputationPresets = { 0, 100, 500, 1000 };
     private readonly List<CatalogItem> catalogItems = new();
     private readonly List<Contact> contacts = new();
     private bool catalogLoaded;
+    private int activeTab;
+    private int catalogPage;
+    private int safeStashSelection = -1;
     private GUISkin neonSkin;
     private Texture2D panelTexture;
+    private Texture2D cardTexture;
     private Texture2D buttonTexture;
     private Texture2D buttonHoverTexture;
     private Texture2D buttonActiveTexture;
     private Texture2D borderTexture;
+    private Texture2D chainLinkTexture;
+    private Texture2D glowDotTexture;
+    private Font medievalFont;
+    private GUIStyle borderStyle;
+    private GUIStyle sectionTitleStyle;
+    private GUIStyle hintStyle;
+    private GUIStyle statusStyle;
     private bool unlimitedHealth;
     private bool unlimitedStamina;
     private bool unlimitedBowAmmo;
     private bool noFallDamage;
+    private bool freeCraftingMaterials;
     private bool showQuickActions;
     private bool enemyEsp;
+    private bool killAura;
+    private float killAuraRange = 8f;
+    private float nextKillAuraTick;
     private bool espBones = true;
     private bool espBoxes;
     private bool espNames = true;
@@ -146,11 +165,20 @@ public sealed class SpawnMenu : MonoBehaviour
     private Vector2 stashScroll;
     private IItem selectedStashItem;
     private IItem.RarityID targetRarity = IItem.RarityID.Legendary;
-    private bool showStashTools;
     private string renameText = "";
     private string xpText = "250";
     private int contactIndex;
     private string reputationText = "100";
+    private string backgroundPathText = "";
+    private enum ThemeTarget { Panel, Button, Text, Accent }
+    private ThemeTarget themeTarget = ThemeTarget.Panel;
+    private Color panelColor = new Color(0.12f, 0.085f, 0.058f, 0.99f);
+    private Color buttonColor = new Color(0.23f, 0.165f, 0.11f, 1f);
+    private Color textColor = new Color(0.92f, 0.84f, 0.66f, 1f);
+    private Color accentColor = new Color(0.98f, 0.80f, 0.45f, 1f);
+    private bool customBackground;
+    private bool themeDirty;
+    private float nextThemeApply;
 
     private sealed class CatalogItem
     {
@@ -234,15 +262,21 @@ public sealed class SpawnMenu : MonoBehaviour
 
         if (unlimitedHealth || unlimitedStamina)
             MaintainVitals();
-        if (enemyEsp && Time.unscaledTime >= nextEnemyEspRefresh)
+        if ((enemyEsp || killAura) && Time.unscaledTime >= nextEnemyEspRefresh)
         {
             RefreshEnemyTargets();
-            nextEnemyEspRefresh = Time.unscaledTime + 0.75f;
+            nextEnemyEspRefresh = Time.unscaledTime + (killAura ? 0.25f : 0.75f);
         }
-        else if (!enemyEsp)
+        else if (!enemyEsp && !killAura)
         {
             enemyEspTargets.Clear();
             enemyEspCache.Clear();
+        }
+
+        if (killAura && Time.unscaledTime >= nextKillAuraTick)
+        {
+            ApplyKillAura();
+            nextKillAuraTick = Time.unscaledTime + 0.2f;
         }
 
         if (lootEsp && Time.unscaledTime >= nextLootEspRefresh)
@@ -263,6 +297,11 @@ public sealed class SpawnMenu : MonoBehaviour
     private void OnGUI()
     {
         EnsureNeonTheme();
+        if (themeDirty && Time.unscaledTime >= nextThemeApply)
+        {
+            themeDirty = false;
+            ApplyPalette();
+        }
         GUISkin originalSkin = GUI.skin;
         try
         {
@@ -276,7 +315,11 @@ public sealed class SpawnMenu : MonoBehaviour
             }
             if (open)
             {
-                window = GUI.Window(731642, window, (GUI.WindowFunction)DrawWindow, "NoktWare V2");
+                window.width = Mathf.Min(window.width, Mathf.Max(520f, Screen.width - 24f));
+                window.height = Mathf.Min(window.height, Mathf.Max(480f, Screen.height - 24f));
+                window.x = Mathf.Clamp(window.x, 8f, Mathf.Max(8f, Screen.width - window.width - 8f));
+                window.y = Mathf.Clamp(window.y, 8f, Mathf.Max(8f, Screen.height - window.height - 8f));
+                window = GUI.Window(731642, window, (GUI.WindowFunction)DrawWindow, "NoktWare V3");
                 if (Event.current.type == EventType.Repaint)
                     DrawAnimatedBorder(window);
             }
@@ -293,223 +336,657 @@ public sealed class SpawnMenu : MonoBehaviour
             return;
 
         neonSkin = UnityEngine.Object.Instantiate(GUI.skin);
-        neonSkin.name = "Expedition Neon Skin";
-        panelTexture = MakeTexture(new Color(0.025f, 0.045f, 0.085f, 0.98f));
-        buttonTexture = MakeTexture(new Color(0.035f, 0.12f, 0.18f, 1f));
-        buttonHoverTexture = MakeTexture(new Color(0.04f, 0.32f, 0.4f, 1f));
-        buttonActiveTexture = MakeTexture(new Color(0.32f, 0.08f, 0.3f, 1f));
-        borderTexture = MakeTexture(Color.white);
+        neonSkin.name = "NoktWare Medieval Skin";
+        medievalFont = Font.CreateDynamicFontFromOSFont("Georgia", 14);
+        neonSkin.font = medievalFont;
+
+        neonSkin.window.border = MakeOffsets(8, 8, 8, 8);
+        neonSkin.window.padding = MakeOffsets(12, 12, 14, 12);
+        neonSkin.box.border = MakeOffsets(8, 8, 8, 8);
+        neonSkin.box.padding = MakeOffsets(12, 12, 10, 10);
+        neonSkin.button.border = MakeOffsets(4, 4, 4, 4);
+        neonSkin.button.padding = MakeOffsets(10, 10, 7, 7);
+        neonSkin.button.fontStyle = FontStyle.Bold;
+        neonSkin.button.fontSize = 13;
+        neonSkin.textField.border = MakeOffsets(4, 4, 4, 4);
+        neonSkin.textField.padding = MakeOffsets(10, 10, 6, 6);
+        neonSkin.toggle.border = MakeOffsets(4, 4, 4, 4);
+        neonSkin.toggle.padding = MakeOffsets(10, 10, 7, 7);
+        neonSkin.scrollView.border = MakeOffsets(8, 8, 8, 8);
+
+        borderTexture = MakeRoundedOutlineTexture(64, 64, 8f, 3f);
+        chainLinkTexture = MakeChainLinkTexture();
+        glowDotTexture = MakeGlowDotTexture(32);
+
+        borderStyle = new GUIStyle { border = MakeOffsets(8, 8, 8, 8), normal = { background = borderTexture } };
+        sectionTitleStyle = new GUIStyle(neonSkin.label) { fontSize = 13, fontStyle = FontStyle.Bold };
+        hintStyle = new GUIStyle(neonSkin.label) { fontSize = 10, wordWrap = true };
+        statusStyle = new GUIStyle(neonSkin.label) { fontSize = 10, wordWrap = true };
+
+        Texture2D image = LoadBackgroundImage();
+        if (image != null)
+        {
+            panelTexture = image;
+            customBackground = true;
+        }
+        ApplyPalette();
+    }
+
+    private void ApplyPalette()
+    {
+        if (neonSkin == null)
+            return;
+
+        var previous = new List<Texture2D> { cardTexture, buttonTexture, buttonHoverTexture, buttonActiveTexture };
+        if (!customBackground)
+        {
+            previous.Add(panelTexture);
+            panelTexture = MakeStoneTexture(panelColor, 64, 6f, 0.07f);
+        }
+        cardTexture = MakeStoneTexture(Color.Lerp(panelColor, buttonColor, 0.5f), 64, 5f, 0.06f);
+        buttonTexture = MakeStoneTexture(buttonColor, 64, 4f, 0.08f);
+        buttonHoverTexture = MakeStoneTexture(Color.Lerp(buttonColor, Color.white, 0.12f), 64, 4f, 0.08f);
+        buttonActiveTexture = MakeStoneTexture(Color.Lerp(buttonColor, accentColor, 0.35f), 64, 4f, 0.08f);
 
         neonSkin.window.normal.background = panelTexture;
         neonSkin.window.onNormal.background = panelTexture;
-        neonSkin.window.normal.textColor = new Color(0.22f, 0.95f, 1f);
-        neonSkin.box.normal.background = panelTexture;
-        neonSkin.box.normal.textColor = new Color(0.55f, 0.86f, 0.96f);
-        neonSkin.label.normal.textColor = new Color(0.72f, 0.9f, 1f);
+        neonSkin.window.normal.textColor = textColor;
+
+        neonSkin.box.normal.background = cardTexture;
+        neonSkin.box.normal.textColor = textColor;
+        neonSkin.label.normal.textColor = textColor;
+
         neonSkin.button.normal.background = buttonTexture;
         neonSkin.button.hover.background = buttonHoverTexture;
         neonSkin.button.active.background = buttonActiveTexture;
-        neonSkin.button.normal.textColor = new Color(0.34f, 0.98f, 1f);
-        neonSkin.button.hover.textColor = Color.white;
-        neonSkin.button.active.textColor = new Color(1f, 0.55f, 0.92f);
+        neonSkin.button.normal.textColor = textColor;
+        neonSkin.button.hover.textColor = accentColor;
+        neonSkin.button.active.textColor = Color.Lerp(accentColor, Color.white, 0.25f);
+
         neonSkin.textField.normal.background = buttonTexture;
-        neonSkin.textField.focused.background = buttonHoverTexture;
-        neonSkin.textField.normal.textColor = Color.white;
-        neonSkin.textField.focused.textColor = Color.white;
-        neonSkin.toggle.normal.textColor = new Color(0.72f, 0.9f, 1f);
-        neonSkin.toggle.onNormal.textColor = new Color(0.36f, 1f, 0.82f);
-        neonSkin.toggle.hover.textColor = Color.white;
-        neonSkin.scrollView.normal.background = panelTexture;
+        neonSkin.textField.hover.background = buttonTexture;
+        neonSkin.textField.focused.background = buttonTexture;
+        neonSkin.textField.onNormal.background = buttonTexture;
+        neonSkin.textField.onHover.background = buttonTexture;
+        neonSkin.textField.onFocused.background = buttonTexture;
+        neonSkin.textField.active.background = buttonActiveTexture;
+        neonSkin.textField.onActive.background = buttonActiveTexture;
+        neonSkin.textField.normal.textColor = textColor;
+        neonSkin.textField.hover.textColor = textColor;
+        neonSkin.textField.focused.textColor = textColor;
+        neonSkin.textField.onNormal.textColor = textColor;
+        neonSkin.textField.onHover.textColor = textColor;
+        neonSkin.textField.onFocused.textColor = textColor;
+        neonSkin.textField.active.textColor = accentColor;
+        neonSkin.textField.onActive.textColor = accentColor;
+
+        neonSkin.toggle.normal.background = buttonTexture;
+        neonSkin.toggle.onNormal.background = buttonActiveTexture;
+        neonSkin.toggle.normal.textColor = textColor;
+        neonSkin.toggle.hover.textColor = accentColor;
+        neonSkin.toggle.onNormal.textColor = accentColor;
+
+        neonSkin.scrollView.normal.background = cardTexture;
+
+        sectionTitleStyle.normal.textColor = accentColor;
+        hintStyle.normal.textColor = Color.Lerp(textColor, new Color(0.5f, 0.45f, 0.4f), 0.35f);
+        statusStyle.normal.textColor = Color.Lerp(accentColor, new Color(1f, 0.5f, 0.3f), 0.5f);
+
+        foreach (Texture2D old in previous)
+            if (old != null)
+                UnityEngine.Object.Destroy(old);
     }
 
-    private static Texture2D MakeTexture(Color color)
+    private static RectOffset MakeOffsets(int left, int right, int top, int bottom)
     {
-        var texture = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        var offsets = new RectOffset();
+        offsets.left = left;
+        offsets.right = right;
+        offsets.top = top;
+        offsets.bottom = bottom;
+        return offsets;
+    }
+
+    private static Texture2D MakeRoundedTexture(Color color, int size, float radius)
+    {
+        var texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
         texture.hideFlags = HideFlags.HideAndDontSave;
-        texture.filterMode = FilterMode.Point;
-        texture.SetPixel(0, 0, color);
+        texture.filterMode = FilterMode.Bilinear;
+        float half = size * 0.5f;
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float distance = RoundedRectDistance(x + 0.5f - half, y + 0.5f - half, half - 1f, radius);
+            float coverage = 1f - Mathf.Clamp01(distance + 0.5f);
+            texture.SetPixel(x, y, new Color(color.r, color.g, color.b, color.a * coverage));
+        }
+        texture.Apply();
+        return texture;
+    }
+
+    private static Texture2D MakeRoundedOutlineTexture(int width, int height, float radius, float thickness)
+    {
+        var texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+        texture.hideFlags = HideFlags.HideAndDontSave;
+        texture.filterMode = FilterMode.Bilinear;
+        float halfWidth = width * 0.5f;
+        float halfHeight = height * 0.5f;
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            float px = x + 0.5f - halfWidth;
+            float py = y + 0.5f - halfHeight;
+            float outer = 1f - Mathf.Clamp01(RoundedRectDistance(px, py, halfWidth - 1f, radius) + 0.5f);
+            float inner = 1f - Mathf.Clamp01(RoundedRectDistance(px, py, halfWidth - thickness - 1f, radius - thickness) + 0.5f);
+            float alpha = Mathf.Clamp01(outer - inner);
+            texture.SetPixel(x, y, new Color(1f, 1f, 1f, alpha));
+        }
+        texture.Apply();
+        return texture;
+    }
+
+    private static float RoundedRectDistance(float x, float y, float halfExtent, float radius)
+    {
+        float qx = Mathf.Abs(x) - (halfExtent - radius);
+        float qy = Mathf.Abs(y) - (halfExtent - radius);
+        float outside = Mathf.Sqrt(Mathf.Max(qx, 0f) * Mathf.Max(qx, 0f) + Mathf.Max(qy, 0f) * Mathf.Max(qy, 0f));
+        float inside = Mathf.Min(Mathf.Max(qx, qy), 0f);
+        return outside + inside - radius;
+    }
+
+    private static Texture2D MakeGlowDotTexture(int size)
+    {
+        var texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        texture.hideFlags = HideFlags.HideAndDontSave;
+        texture.filterMode = FilterMode.Bilinear;
+        float center = (size - 1) * 0.5f;
+        float radius = size * 0.48f;
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float distance = Vector2.Distance(new Vector2(x, y), new Vector2(center, center));
+            float alpha = 1f - Mathf.Clamp01((distance - radius * 0.48f) / (radius * 0.52f));
+            texture.SetPixel(x, y, new Color(1f, 1f, 1f, alpha));
+        }
+        texture.Apply();
+        return texture;
+    }
+
+    private void ApplyBackgroundImage(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                status = "Paste the full path to a .png file first.";
+                return;
+            }
+            path = path.Trim().Trim('"');
+            if (!path.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+            {
+                status = "Choose a .png file.";
+                return;
+            }
+            if (!System.IO.File.Exists(path))
+            {
+                status = "That file was not found.";
+                return;
+            }
+            byte[] bytes = System.IO.File.ReadAllBytes(path);
+            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            texture.filterMode = FilterMode.Bilinear;
+            if (!ImageConversion.LoadImage(texture, bytes))
+            {
+                status = "Could not read that PNG.";
+                return;
+            }
+            panelTexture = texture;
+            customBackground = true;
+            neonSkin.window.normal.background = texture;
+            neonSkin.window.onNormal.background = texture;
+            status = "Menu background set.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not load background. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
+    private void ResetBackground()
+    {
+        customBackground = false;
+        ApplyPalette();
+        status = "Menu background reset.";
+    }
+
+    private void QueuePaletteApply()
+    {
+        themeDirty = true;
+        nextThemeApply = Time.unscaledTime + 0.1f;
+    }
+
+    private Color GetThemeColor(ThemeTarget target)
+    {
+        switch (target)
+        {
+            case ThemeTarget.Panel: return panelColor;
+            case ThemeTarget.Button: return buttonColor;
+            case ThemeTarget.Text: return textColor;
+            default: return accentColor;
+        }
+    }
+
+    private void SetThemeColor(ThemeTarget target, Color color)
+    {
+        switch (target)
+        {
+            case ThemeTarget.Panel: panelColor = color; break;
+            case ThemeTarget.Button: buttonColor = color; break;
+            case ThemeTarget.Text: textColor = color; break;
+            default: accentColor = color; break;
+        }
+    }
+
+    private void SetPalette(Color panel, Color button, Color text, Color accent)
+    {
+        panelColor = panel;
+        buttonColor = button;
+        textColor = text;
+        accentColor = accent;
+        QueuePaletteApply();
+    }
+
+    private void ApplyPreset(int index)
+    {
+        switch (index)
+        {
+            case 0: SetPalette(new Color(0.12f, 0.085f, 0.058f, 0.99f), new Color(0.23f, 0.165f, 0.11f, 1f), new Color(0.92f, 0.84f, 0.66f, 1f), new Color(0.98f, 0.80f, 0.45f, 1f)); break;
+            case 1: SetPalette(new Color(0.10f, 0.10f, 0.11f, 0.99f), new Color(0.20f, 0.20f, 0.22f, 1f), new Color(0.85f, 0.85f, 0.88f, 1f), new Color(0.70f, 0.72f, 0.78f, 1f)); break;
+            case 2: SetPalette(new Color(0.14f, 0.04f, 0.04f, 0.99f), new Color(0.30f, 0.06f, 0.07f, 1f), new Color(0.95f, 0.85f, 0.80f, 1f), new Color(0.92f, 0.70f, 0.30f, 1f)); break;
+            case 3: SetPalette(new Color(0.05f, 0.07f, 0.16f, 0.99f), new Color(0.12f, 0.16f, 0.32f, 1f), new Color(0.88f, 0.90f, 0.96f, 1f), new Color(0.90f, 0.75f, 0.35f, 1f)); break;
+            case 4: SetPalette(new Color(0.06f, 0.10f, 0.06f, 0.99f), new Color(0.14f, 0.24f, 0.13f, 1f), new Color(0.86f, 0.90f, 0.78f, 1f), new Color(0.84f, 0.70f, 0.34f, 1f)); break;
+        }
+    }
+
+    private void DrawSafeTheme(float w)
+    {
+        GUI.Label(new Rect(14, 82, w - 28, 24), "COLOR PICKER  ·  pick a part, then drag the sliders");
+        string[] targets = { "PANEL", "BUTTONS", "TEXT", "ACCENT" };
+        float tw = (w - 28f) / targets.Length;
+        for (int i = 0; i < targets.Length; i++)
+            if (GUI.Button(new Rect(14 + i * tw, 110, tw - 4, 30), ((int)themeTarget == i ? "• " : "") + targets[i]))
+                themeTarget = (ThemeTarget)i;
+
+        Color current = GetThemeColor(themeTarget);
+        GUI.Label(new Rect(14, 156, 60, 24), "RED");
+        float r = GUI.HorizontalSlider(new Rect(80, 162, w - 220, 20), current.r, 0f, 1f);
+        GUI.Label(new Rect(14, 186, 60, 24), "GREEN");
+        float g = GUI.HorizontalSlider(new Rect(80, 192, w - 220, 20), current.g, 0f, 1f);
+        GUI.Label(new Rect(14, 216, 60, 24), "BLUE");
+        float b = GUI.HorizontalSlider(new Rect(80, 222, w - 220, 20), current.b, 0f, 1f);
+        Color next = new Color(r, g, b, current.a);
+        if (next != current)
+        {
+            SetThemeColor(themeTarget, next);
+            QueuePaletteApply();
+        }
+
+        Color previousColor = GUI.color;
+        GUI.color = next;
+        GUI.DrawTexture(new Rect(w - 126, 156, 96, 80), Texture2D.whiteTexture);
+        GUI.color = previousColor;
+
+        GUI.Label(new Rect(14, 256, w - 28, 24), "PRESETS");
+        string[] presets = { "MEDIEVAL", "IRON", "CRIMSON", "ROYAL", "FOREST" };
+        float pw = (w - 28f) / presets.Length;
+        for (int i = 0; i < presets.Length; i++)
+            if (GUI.Button(new Rect(14 + i * pw, 282, pw - 4, 30), presets[i]))
+                ApplyPreset(i);
+
+        GUI.Label(new Rect(14, 336, w - 28, 24), "MENU BACKGROUND  ·  paste a .png file path");
+        backgroundPathText = GUI.TextField(new Rect(14, 366, w - 150, 30), backgroundPathText);
+        if (GUI.Button(new Rect(w - 128, 366, 56, 30), "SET")) ApplyBackgroundImage(backgroundPathText);
+        if (GUI.Button(new Rect(w - 68, 366, 56, 30), "RESET")) ResetBackground();
+    }
+
+    private static Texture2D LoadBackgroundImage()
+    {
+        try
+        {
+            string path = System.IO.Path.Combine(BepInEx.Paths.PluginPath, "ExpeditionSpawnMenu", "background.png");
+            if (!System.IO.File.Exists(path))
+                return null;
+            byte[] bytes = System.IO.File.ReadAllBytes(path);
+            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            texture.hideFlags = HideFlags.HideAndDontSave;
+            texture.filterMode = FilterMode.Bilinear;
+            if (!ImageConversion.LoadImage(texture, bytes))
+                return null;
+            return texture;
+        }
+        catch (Exception ex)
+        {
+            PluginLog(ex);
+            return null;
+        }
+    }
+
+    private static Texture2D MakeStoneTexture(Color color, int size, float radius, float grain)
+    {
+        var texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        texture.hideFlags = HideFlags.HideAndDontSave;
+        texture.filterMode = FilterMode.Bilinear;
+        float half = size * 0.5f;
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float distance = RoundedRectDistance(x + 0.5f - half, y + 0.5f - half, half - 1f, radius);
+            float coverage = 1f - Mathf.Clamp01(distance + 0.5f);
+            float noise = Mathf.PerlinNoise(x * 0.18f, y * 0.18f) * 0.6f +
+                          Mathf.PerlinNoise(x * 0.6f, y * 0.6f) * 0.4f - 0.5f;
+            float shade = 1f + noise * grain * 2f;
+            float rim = (x < 2 || y < 2 || x >= size - 2 || y >= size - 2) ? 0.8f : 1f;
+            texture.SetPixel(x, y, new Color(
+                Mathf.Clamp01(color.r * shade * rim),
+                Mathf.Clamp01(color.g * shade * rim),
+                Mathf.Clamp01(color.b * shade * rim),
+                color.a * coverage));
+        }
+        texture.Apply();
+        return texture;
+    }
+
+    private static Texture2D MakeChainLinkTexture()
+    {
+        const int width = 44;
+        const int height = 24;
+        var texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+        texture.hideFlags = HideFlags.HideAndDontSave;
+        texture.filterMode = FilterMode.Bilinear;
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            float ax = (x - 13f) / 10f;
+            float ay = (y - 12f) / 7f;
+            float bx = (x - 31f) / 10f;
+            float by = (y - 12f) / 7f;
+            float da = Mathf.Sqrt(ax * ax + ay * ay);
+            float db = Mathf.Sqrt(bx * bx + by * by);
+            bool ringA = da > 0.70f && da < 1.20f;
+            bool ringB = db > 0.70f && db < 1.20f;
+            if (!ringA && !ringB)
+            {
+                texture.SetPixel(x, y, Color.clear);
+                continue;
+            }
+
+            bool rust = (x == 5 && y == 7) || (x == 7 && y == 6) ||
+                        (x == 35 && y == 17) || (x == 37 && y == 16) ||
+                        (x == 21 && y == 5);
+            bool highlight = (ringA && ay < -0.55f) || (ringB && by < -0.55f);
+            texture.SetPixel(x, y, rust
+                ? new Color(0.42f, 0.22f, 0.10f, 0.95f)
+                : highlight
+                    ? new Color(0.74f, 0.60f, 0.38f, 1f)
+                    : new Color(0.20f, 0.18f, 0.16f, 1f));
+        }
         texture.Apply();
         return texture;
     }
 
     private void DrawAnimatedBorder(Rect rect)
     {
-        if (borderTexture == null)
+        if (borderStyle == null || chainLinkTexture == null)
             return;
 
-        float pulse = 0.68f + 0.22f * Mathf.Sin(Time.unscaledTime * 2.4f);
-        float thickness = 2f;
+        float pulse = 0.82f + 0.12f * Mathf.Sin(Time.unscaledTime * 1.2f);
         Color previous = GUI.color;
-        GUI.color = new Color(0.02f, 0.78f, 0.98f, pulse);
-        GUI.DrawTexture(new Rect(rect.x, rect.y, rect.width, thickness), borderTexture);
-        GUI.DrawTexture(new Rect(rect.x, rect.yMax - thickness, rect.width, thickness), borderTexture);
-        GUI.DrawTexture(new Rect(rect.x, rect.y, thickness, rect.height), borderTexture);
-        GUI.DrawTexture(new Rect(rect.xMax - thickness, rect.y, thickness, rect.height), borderTexture);
+        GUI.color = new Color(accentColor.r * 0.65f, accentColor.g * 0.65f, accentColor.b * 0.65f, pulse);
+        borderStyle.Draw(rect, GUIContent.none, false, false, false, false);
 
-        float travel = Mathf.Repeat(Time.unscaledTime * 0.42f, 1f);
-        float segment = 0.16f;
-        GUI.color = new Color(0.45f, 1f, 1f, 0.95f);
-        DrawBorderHighlight(rect, travel, segment, thickness);
-        DrawBorderHighlight(rect, Mathf.Repeat(travel + 0.5f, 1f), segment, thickness);
+        float radius = 20f;
+        float perimeter = 2f * (rect.width + rect.height - 4f * radius) + 2f * Mathf.PI * radius;
+        Matrix4x4 oldMatrix = GUI.matrix;
+        GUI.color = Color.white;
+        for (float distance = 14f; distance < perimeter; distance += 30f)
+        {
+            Vector2 point = GetRoundedBorderPoint(rect, distance, radius);
+            Vector2 before = GetRoundedBorderPoint(rect, Mathf.Repeat(distance - 2f, perimeter), radius);
+            Vector2 after = GetRoundedBorderPoint(rect, Mathf.Repeat(distance + 2f, perimeter), radius);
+            Vector2 tangent = after - before;
+            float angle = Mathf.Atan2(tangent.y, tangent.x) * Mathf.Rad2Deg;
+            GUIUtility.RotateAroundPivot(angle, point);
+            GUI.DrawTexture(new Rect(point.x - 22f, point.y - 12f, 44f, 24f), chainLinkTexture);
+            GUI.matrix = oldMatrix;
+        }
+        GUI.matrix = oldMatrix;
         GUI.color = previous;
     }
 
-    private void DrawBorderHighlight(Rect rect, float position, float length, float thickness)
+    private static Vector2 GetRoundedBorderPoint(Rect rect, float distance, float radius)
     {
-        if (position < 0.25f)
+        float horizontal = Mathf.Max(0f, rect.width - 2f * radius);
+        float vertical = Mathf.Max(0f, rect.height - 2f * radius);
+        float arc = Mathf.PI * radius * 0.5f;
+
+        if (distance < horizontal)
+            return new Vector2(rect.x + radius + distance, rect.y);
+        distance -= horizontal;
+        if (distance < arc)
         {
-            float t = position / 0.25f;
-            GUI.DrawTexture(new Rect(rect.x + t * rect.width, rect.y, rect.width * length, thickness), borderTexture);
+            float angle = -Mathf.PI * 0.5f + distance / radius;
+            return new Vector2(rect.xMax - radius + Mathf.Cos(angle) * radius, rect.y + radius + Mathf.Sin(angle) * radius);
         }
-        else if (position < 0.5f)
+        distance -= arc;
+        if (distance < vertical)
+            return new Vector2(rect.xMax, rect.y + radius + distance);
+        distance -= vertical;
+        if (distance < arc)
         {
-            float t = (position - 0.25f) / 0.25f;
-            GUI.DrawTexture(new Rect(rect.xMax - thickness, rect.y + t * rect.height, thickness, rect.height * length), borderTexture);
+            float angle = distance / radius;
+            return new Vector2(rect.xMax - radius + Mathf.Cos(angle) * radius, rect.yMax - radius + Mathf.Sin(angle) * radius);
         }
-        else if (position < 0.75f)
+        distance -= arc;
+        if (distance < horizontal)
+            return new Vector2(rect.xMax - radius - distance, rect.yMax);
+        distance -= horizontal;
+        if (distance < arc)
         {
-            float t = (position - 0.5f) / 0.25f;
-            GUI.DrawTexture(new Rect(rect.xMax - t * rect.width - rect.width * length, rect.yMax - thickness, rect.width * length, thickness), borderTexture);
+            float angle = Mathf.PI * 0.5f + distance / radius;
+            return new Vector2(rect.x + radius + Mathf.Cos(angle) * radius, rect.yMax - radius + Mathf.Sin(angle) * radius);
         }
-        else
-        {
-            float t = (position - 0.75f) / 0.25f;
-            GUI.DrawTexture(new Rect(rect.x, rect.yMax - t * rect.height - rect.height * length, thickness, rect.height * length), borderTexture);
-        }
+        distance -= arc;
+        if (distance < vertical)
+            return new Vector2(rect.x, rect.yMax - radius - distance);
+        distance -= vertical;
+        float topLeftAngle = Mathf.PI + distance / radius;
+        return new Vector2(rect.x + radius + Mathf.Cos(topLeftAngle) * radius, rect.y + radius + Mathf.Sin(topLeftAngle) * radius);
     }
 
     private void DrawWindow(int id)
     {
+        // Use fixed-rectangle IMGUI controls here. Unity's GUILayout overloads in this
+        // IL2CPP build fail method unstripping and can take the game down when F6 opens.
+        float w = window.width;
+        string[] tabs = { "SPAWNER", "PLAYER", "VISUALS", "THEME", "PROGRESS", "STASH" };
+        float tabWidth = (w - 32f) / tabs.Length;
+        for (int i = 0; i < tabs.Length; i++)
+            if (GUI.Button(new Rect(12 + i * tabWidth, 34, tabWidth - 4, 34), tabs[i]))
+                activeTab = i;
+
+        switch (activeTab)
+        {
+            case 0: DrawSafeSpawner(w); break;
+            case 1: DrawSafePlayer(w); break;
+            case 2: DrawSafeVisuals(w); break;
+            case 3: DrawSafeTheme(w); break;
+            case 4: DrawSafeProgress(w); break;
+            case 5: DrawSafeStash(w); break;
+        }
+        GUI.Label(new Rect(14, window.height - 42, w - 28, 34), status + "   |   NOKTWARE V3");
+        UnlimitedBowAmmoEnabled = unlimitedBowAmmo;
+        NoFallDamageEnabled = noFallDamage;
+        FreeCraftingMaterialsEnabled = freeCraftingMaterials;
+        GUI.DragWindow(new Rect(0, 0, w, 24));
+    }
+
+    private bool SafeToggle(float x, float y, float width, string label, bool value)
+    {
+        bool next = GUI.Button(new Rect(x, y, width, 32), (value ? "●  " : "○  ") + label);
+        return next ? !value : value;
+    }
+
+    private void DrawSafeSpawner(float w)
+    {
+        GUI.Label(new Rect(14, 78, w - 28, 24), catalogLoaded ? $"ITEM SPAWNER  ·  {catalogItems.Count} templates" : "ITEM SPAWNER");
+        filter = GUI.TextField(new Rect(14, 108, w - 132, 32), filter);
+        if (GUI.Button(new Rect(w - 108, 108, 94, 32), "REFRESH")) LoadCatalog();
+        string[] cats = { "ALL", "WEAPONS", "ARMOR", "PARTS" };
+        float cw = (w - 36f) / cats.Length;
+        for (int i = 0; i < cats.Length; i++)
+            if (GUI.Button(new Rect(14 + i * cw, 148, cw - 4, 30), (itemCategory == i ? "• " : "") + cats[i])) itemCategory = i;
+        GUI.Label(new Rect(14, 184, 52, 28), "COUNT");
+        amountText = GUI.TextField(new Rect(68, 184, 70, 28), amountText);
+        GUI.Label(new Rect(150, 184, w - 164, 28), "Choose an item, then press SPAWN.");
+        const int pageSize = 11;
+        List<CatalogItem> visible = new List<CatalogItem>();
+        foreach (CatalogItem entry in catalogItems)
+        {
+            if ((itemCategory == 1 && !entry.FullWeapon) ||
+                (itemCategory == 2 && !entry.Armor) ||
+                (itemCategory == 3 && !entry.WeaponPart) ||
+                (!string.IsNullOrWhiteSpace(filter) && entry.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0))
+                continue;
+            visible.Add(entry);
+        }
+        int pages = Math.Max(1, (visible.Count + pageSize - 1) / pageSize);
+        catalogPage = Mathf.Clamp(catalogPage, 0, pages - 1);
+        GUI.Label(new Rect(14, 218, w - 130, 24), $"CATALOG  ·  {visible.Count} matches  ·  page {catalogPage + 1}/{pages}");
+        if (GUI.Button(new Rect(w - 104, 216, 40, 28), "<")) catalogPage = (catalogPage - 1 + pages) % pages;
+        if (GUI.Button(new Rect(w - 58, 216, 44, 28), ">")) catalogPage = (catalogPage + 1) % pages;
+        int start = catalogPage * pageSize;
+        for (int i = start; i < Math.Min(start + pageSize, visible.Count); i++)
+        {
+            float y = 246 + (i - start) * 39;
+            GUI.Label(new Rect(18, y, w - 140, 32), visible[i].Name);
+            if (GUI.Button(new Rect(w - 112, y, 98, 32), "SPAWN")) Spawn(visible[i].Template);
+        }
+    }
+
+    private void DrawSafePlayer(float w)
+    {
+        GUI.Label(new Rect(14, 82, w - 28, 28), "SURVIVAL OPTIONS");
+        unlimitedHealth = SafeToggle(14, 116, w - 28, "UNLIMITED HEALTH", unlimitedHealth);
+        unlimitedStamina = SafeToggle(14, 154, w - 28, "UNLIMITED STAMINA", unlimitedStamina);
+        unlimitedBowAmmo = SafeToggle(14, 192, w - 28, "UNLIMITED BOW AMMO", unlimitedBowAmmo);
+        noFallDamage = SafeToggle(14, 230, w - 28, "NO FALL DAMAGE", noFallDamage);
+        if (GUI.Button(new Rect(14, 270, w - 28, 34), "REFILL HEALTH + STAMINA")) RefillVitalsNow();
+        GUI.Label(new Rect(14, 322, w - 28, 28), "COMBAT");
+        killAura = SafeToggle(14, 354, w - 28, "KILL AURA", killAura);
+        GUI.Label(new Rect(14, 394, 115, 26), $"RADIUS  {killAuraRange:0.0}m");
+        killAuraRange = GUI.HorizontalSlider(new Rect(132, 398, w - 154, 22), killAuraRange, 3f, 20f);
+    }
+
+    private void DrawSafeVisuals(float w)
+    {
+        GUI.Label(new Rect(14, 82, w - 28, 28), "ENEMY ESP");
+        enemyEsp = SafeToggle(14, 114, w - 28, "ENEMY ESP", enemyEsp);
+        espBones = SafeToggle(14, 152, w - 28, "BONE ESP", espBones);
+        espBoxes = SafeToggle(14, 190, w - 28, "BOXES", espBoxes);
+        espNames = SafeToggle(14, 228, w - 28, "NAMES", espNames);
+        espHealth = SafeToggle(14, 266, w - 28, "HEALTH", espHealth);
+        espDistance = SafeToggle(14, 304, w - 28, "DISTANCE", espDistance);
+        GUI.Label(new Rect(14, 344, 115, 26), $"RANGE {espMaxDistance:0}m");
+        espMaxDistance = GUI.HorizontalSlider(new Rect(132, 348, w - 154, 22), espMaxDistance, 30f, 200f);
+        GUI.Label(new Rect(14, 388, w - 28, 28), "LOOTABLE ESP");
+        lootEsp = SafeToggle(14, 420, w - 28, "LOOTABLE ESP", lootEsp);
+        lootStorage = SafeToggle(14, 458, w - 28, "CHESTS", lootStorage);
+        lootCorpses = SafeToggle(14, 496, w - 28, "CORPSES", lootCorpses);
+        lootContainers = SafeToggle(14, 534, w - 28, "CONTAINERS", lootContainers);
+        lootTableDrops = SafeToggle(14, 572, w - 28, "LOOT DROPS", lootTableDrops);
+        lootItemDrops = SafeToggle(14, 610, w - 28, "SINGLE ITEMS", lootItemDrops);
+        lootMarkers = SafeToggle(14, 648, w - 28, "WORLD MARKERS", lootMarkers);
+    }
+
+    private void DrawSafeProgress(float w)
+    {
+        GUI.Label(new Rect(14, 82, w - 28, 28), "UNLOCKS + CRAFTING");
+        if (GUI.Button(new Rect(14, 114, w - 28, 34), "UNLOCK ALL DEMO SKILLS")) UnlockAllSkills();
+        if (GUI.Button(new Rect(14, 152, w - 28, 34), "UNLOCK ALL CRAFTING RECIPES")) UnlockAllCraftingRecipes();
+        freeCraftingMaterials = SafeToggle(14, 190, w - 28, "CRAFT WITHOUT MATERIALS", freeCraftingMaterials);
+        if (GUI.Button(new Rect(14, 228, w - 28, 34), "MAX BUILT CAMP UPGRADES")) MaxCampConstruction();
+        GUI.Label(new Rect(14, 274, 100, 28), "ADD XP");
+        xpText = GUI.TextField(new Rect(112, 274, 130, 28), xpText);
+        if (GUI.Button(new Rect(252, 274, 104, 28), "ADD XP")) AddExperience();
+        GUI.Label(new Rect(14, 316, w - 28, 28), "TRADER REPUTATION");
+        if (contacts.Count > 0)
+        {
+            if (GUI.Button(new Rect(14, 348, 38, 30), "<")) contactIndex = (contactIndex - 1 + contacts.Count) % contacts.Count;
+            GUI.Label(new Rect(58, 348, 210, 30), ContactName(contacts[contactIndex]));
+            if (GUI.Button(new Rect(270, 348, 38, 30), ">")) contactIndex = (contactIndex + 1) % contacts.Count;
+            reputationText = GUI.TextField(new Rect(316, 348, 110, 30), reputationText);
+            if (GUI.Button(new Rect(434, 348, 80, 30), "SET")) SetReputation();
+        }
+        else GUI.Label(new Rect(14, 348, w - 28, 30), "Trader list loads after entering the game world.");
+    }
+
+    private void DrawSafeStash(float w)
+    {
+        GUI.Label(new Rect(14, 82, w - 28, 28), "STASH TOOLKIT  ·  SELECT AN ITEM TO EDIT");
+        Inventory inventory = Stash.Inventory;
+        if (inventory == null || inventory.Slots == null) { GUI.Label(new Rect(14, 118, w - 28, 30), "Stash inventory is not available."); return; }
+        List<IItem> items = new List<IItem>();
+        foreach (InventorySlot slot in inventory.Slots)
+            if (slot != null && slot.IsOrigin && slot.Stack != null && slot.Stack.Item != null) items.Add(slot.Stack.Item);
+        for (int i = 0; i < Math.Min(10, items.Count); i++)
+        {
+            float y = 116 + i * 34;
+            if (GUI.Button(new Rect(14, y, w - 28, 30), (safeStashSelection == i ? "•  " : "") + DisplayName(items[i]) + "  [" + items[i].Rarity + "]"))
+                safeStashSelection = i;
+        }
+        float controlsY = 470;
+        GUI.Label(new Rect(14, controlsY, 110, 28), "TARGET RARITY");
+        if (GUI.Button(new Rect(126, controlsY, 40, 28), "<")) targetRarity = (IItem.RarityID)(((int)targetRarity + 4) % 5);
+        GUI.Label(new Rect(172, controlsY, 130, 28), targetRarity.ToString());
+        if (GUI.Button(new Rect(308, controlsY, 40, 28), ">")) targetRarity = (IItem.RarityID)(((int)targetRarity + 1) % 5);
+        if (GUI.Button(new Rect(356, controlsY, 120, 28), "APPLY RARITY") && safeStashSelection >= 0 && safeStashSelection < items.Count)
+        { selectedStashItem = items[safeStashSelection]; ImproveSelectedRarity(); }
+        GUI.Label(new Rect(14, 510, 110, 28), "WEAPON NAME");
+        renameText = GUI.TextField(new Rect(126, 510, w - 244, 28), renameText);
+        if (GUI.Button(new Rect(w - 108, 510, 94, 28), "RENAME") && safeStashSelection >= 0 && safeStashSelection < items.Count)
+        { selectedStashItem = items[safeStashSelection]; RenameSelectedWeapon(); }
+    }
+
+    private void DrawSpawnerPage()
+    {
+        BeginCard("ITEM SPAWNER", catalogLoaded ? $"{catalogItems.Count} loaded item templates" : "Search and add items to your inventory.");
         GUILayout.BeginHorizontal();
-        GUILayout.Label("SEARCH", GUILayout.Width(64));
-        filter = GUILayout.TextField(filter);
-        if (GUILayout.Button("REFRESH", GUILayout.Width(76)))
+        filter = GUILayout.TextField(filter, GUILayout.Height(34));
+        if (GUILayout.Button("REFRESH", GUILayout.Width(92), GUILayout.Height(34)))
             LoadCatalog();
         GUILayout.EndHorizontal();
 
-        GUILayout.BeginHorizontal("box");
-        if (GUILayout.Button(itemCategory == 0 ? "ALL ITEMS  ✓" : "ALL ITEMS")) itemCategory = 0;
-        if (GUILayout.Button(itemCategory == 1 ? "FULL WEAPONS  ✓" : "FULL WEAPONS")) itemCategory = 1;
-        GUILayout.EndHorizontal();
-        GUILayout.BeginHorizontal("box");
-        if (GUILayout.Button(itemCategory == 2 ? "ARMOR  ✓" : "ARMOR")) itemCategory = 2;
-        if (GUILayout.Button(itemCategory == 3 ? "WEAPON PARTS  ✓" : "WEAPON PARTS")) itemCategory = 3;
-        GUILayout.EndHorizontal();
-
-        GUILayout.BeginHorizontal("box");
-        unlimitedHealth = GUILayout.Toggle(unlimitedHealth, "Unlimited health");
-        unlimitedStamina = GUILayout.Toggle(unlimitedStamina, "Unlimited stamina");
-        unlimitedBowAmmo = GUILayout.Toggle(unlimitedBowAmmo, "Unlimited bow ammo");
-        UnlimitedBowAmmoEnabled = unlimitedBowAmmo;
-        GUILayout.EndHorizontal();
-        noFallDamage = GUILayout.Toggle(noFallDamage, "No fall damage");
-        NoFallDamageEnabled = noFallDamage;
-
-        if (GUILayout.Button("UNLOCK ALL DEMO SKILLS", GUILayout.Height(34)))
-            UnlockAllSkills();
-        if (GUILayout.Button("MAX BUILT CAMP UPGRADES", GUILayout.Height(32)))
-            MaxCampConstruction();
-
-        enemyEsp = GUILayout.Toggle(enemyEsp, "ENEMY ESP");
-        if (enemyEsp)
-        {
-            GUILayout.BeginHorizontal("box");
-            espBones = GUILayout.Toggle(espBones, "Bones");
-            espBoxes = GUILayout.Toggle(espBoxes, "Boxes");
-            espNames = GUILayout.Toggle(espNames, "Names");
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal("box");
-            espHealth = GUILayout.Toggle(espHealth, "Health");
-            espDistance = GUILayout.Toggle(espDistance, "Distance");
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal("box");
-            GUILayout.Label("ESP RANGE", GUILayout.Width(82));
-            espMaxDistance = GUILayout.HorizontalSlider(espMaxDistance, 30f, 200f);
-            GUILayout.Label($"{espMaxDistance:0}m", GUILayout.Width(42));
-            GUILayout.EndHorizontal();
-        }
-
-        lootEsp = GUILayout.Toggle(lootEsp, "LOOTABLE ESP");
-        if (lootEsp)
-        {
-            GUILayout.BeginHorizontal("box");
-            lootStorage = GUILayout.Toggle(lootStorage, "Chests");
-            lootCorpses = GUILayout.Toggle(lootCorpses, "Corpses");
-            lootContainers = GUILayout.Toggle(lootContainers, "Containers");
-            GUILayout.EndHorizontal();
-            GUILayout.BeginHorizontal("box");
-            lootTableDrops = GUILayout.Toggle(lootTableDrops, "Loot drops");
-            lootItemDrops = GUILayout.Toggle(lootItemDrops, "Single items");
-            lootMarkers = GUILayout.Toggle(lootMarkers, "World markers");
-            GUILayout.EndHorizontal();
-        }
-
-        GUILayout.BeginHorizontal("box");
-        GUILayout.Label("TRADER REP", GUILayout.Width(96));
-        if (contacts.Count > 0)
-        {
-            if (GUILayout.Button("<", GUILayout.Width(28)))
-                contactIndex = (contactIndex - 1 + contacts.Count) % contacts.Count;
-            GUILayout.Label(ContactName(contacts[contactIndex]), GUILayout.Width(145));
-            if (GUILayout.Button(">", GUILayout.Width(28)))
-                contactIndex = (contactIndex + 1) % contacts.Count;
-            reputationText = GUILayout.TextField(reputationText, GUILayout.Width(64));
-            if (GUILayout.Button("Set", GUILayout.Width(44)))
-                SetReputation();
-        }
-        else
-            GUILayout.Label("No traders loaded yet.");
-        GUILayout.EndHorizontal();
-
-        showStashTools = GUILayout.Toggle(showStashTools, "STASH ITEM TOOLKIT  //  " + (showStashTools ? "HIDE" : "OPEN"));
-        if (showStashTools)
-            DrawStashTools();
-
-        GUILayout.BeginHorizontal("box");
-        GUILayout.Label("XP", GUILayout.Width(34));
-        xpText = GUILayout.TextField(xpText, GUILayout.Width(90));
-        if (GUILayout.Button("Add XP", GUILayout.Width(82)))
-            AddExperience();
-        GUILayout.Label("Current: " + (Stash.SkillState == null ? "—" : Stash.SkillState.Experience.ToString()));
-        GUILayout.EndHorizontal();
         GUILayout.BeginHorizontal();
-        GUILayout.Label("COUNT", GUILayout.Width(64));
-        amountText = GUILayout.TextField(amountText, GUILayout.Width(70));
-        GUILayout.Label("Choose an item, then add it to your inventory.");
+        DrawCategoryButton(0, "ALL ITEMS");
+        DrawCategoryButton(1, "WEAPONS");
+        DrawCategoryButton(2, "ARMOR");
+        DrawCategoryButton(3, "PARTS");
         GUILayout.EndHorizontal();
 
-        showQuickActions = GUILayout.Toggle(showQuickActions, "QUICK ACTIONS");
-        if (showQuickActions)
-        {
-            GUILayout.BeginHorizontal("box");
-            GUILayout.Label("COUNT", GUILayout.Width(54));
-            foreach (int amount in SpawnAmountPresets)
-                if (GUILayout.Button(amount.ToString(), GUILayout.Width(48)))
-                    amountText = amount.ToString();
-            GUILayout.EndHorizontal();
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("COUNT", hintStyle, GUILayout.Width(48));
+        amountText = GUILayout.TextField(amountText, GUILayout.Width(72), GUILayout.Height(32));
+        foreach (int amount in SpawnAmountPresets)
+            if (GUILayout.Button(amount.ToString(CultureInfo.InvariantCulture), GUILayout.Width(48), GUILayout.Height(32)))
+                amountText = amount.ToString(CultureInfo.InvariantCulture);
+        GUILayout.EndHorizontal();
+        GUILayout.Label("Choose an item below, then press SPAWN.", hintStyle);
+        EndCard();
 
-            GUILayout.BeginHorizontal("box");
-            GUILayout.Label("XP +", GUILayout.Width(54));
-            foreach (int amount in XpPresets)
-                if (GUILayout.Button(amount.ToString(), GUILayout.Width(74)))
-                {
-                    xpText = amount.ToString();
-                    AddExperience();
-                }
-            if (GUILayout.Button("REFILL VITALS", GUILayout.Width(112)))
-                RefillVitalsNow();
-            GUILayout.EndHorizontal();
-
-            GUILayout.BeginHorizontal("box");
-            GUILayout.Label("REP", GUILayout.Width(54));
-            foreach (int reputation in ReputationPresets)
-                if (GUILayout.Button(reputation.ToString(CultureInfo.InvariantCulture), GUILayout.Width(66)))
-                    SetReputationPreset(reputation);
-            GUILayout.EndHorizontal();
-        }
-
-        GUILayout.Label(status, GUILayout.Height(30));
-        scroll = GUILayout.BeginScrollView(scroll, GUILayout.ExpandHeight(true));
+        BeginCard("CATALOG", "Names are simplified and the list includes loaded game templates.");
+        scroll = GUILayout.BeginScrollView(scroll, GUILayout.Height(Mathf.Clamp(window.height * 0.4f, 230f, 340f)));
         int visibleTemplates = 0;
         foreach (CatalogItem entry in catalogItems)
         {
@@ -522,15 +999,210 @@ public sealed class SpawnMenu : MonoBehaviour
 
             visibleTemplates++;
             GUILayout.BeginHorizontal("box");
-            GUILayout.Label(entry.Name, GUILayout.ExpandWidth(true));
-            if (GUILayout.Button("Spawn", GUILayout.Width(72)))
+            GUILayout.Label(entry.Name, GUILayout.ExpandWidth(true), GUILayout.MinHeight(32));
+            if (GUILayout.Button("SPAWN", GUILayout.Width(86), GUILayout.Height(32)))
                 Spawn(entry.Template);
             GUILayout.EndHorizontal();
         }
         if (visibleTemplates == 0)
-            GUILayout.Label("No matching loaded templates. Press REFRESH after entering the game world.");
+            GUILayout.Label("No matches. Press REFRESH after entering the game world.", hintStyle);
         GUILayout.EndScrollView();
-        GUI.DragWindow(new Rect(0, 0, 10000, 24));
+        EndCard();
+    }
+
+    private void DrawPlayerPage()
+    {
+        BeginCard("SURVIVAL", "Toggle the options you want active.");
+        GUILayout.BeginHorizontal();
+        unlimitedHealth = DrawFeatureToggle(unlimitedHealth, "UNLIMITED HEALTH");
+        unlimitedStamina = DrawFeatureToggle(unlimitedStamina, "UNLIMITED STAMINA");
+        GUILayout.EndHorizontal();
+        GUILayout.BeginHorizontal();
+        unlimitedBowAmmo = DrawFeatureToggle(unlimitedBowAmmo, "UNLIMITED BOW AMMO");
+        noFallDamage = DrawFeatureToggle(noFallDamage, "NO FALL DAMAGE");
+        GUILayout.EndHorizontal();
+        if (GUILayout.Button("REFILL HEALTH + STAMINA", GUILayout.Height(36)))
+            RefillVitalsNow();
+        EndCard();
+
+        BeginCard("COMBAT", "Automatic takedowns for nearby hostiles.");
+        killAura = DrawFeatureToggle(killAura, "KILL AURA");
+        if (killAura)
+            DrawSliderRow("RADIUS", ref killAuraRange, 3f, 20f, "m");
+        EndCard();
+    }
+
+    private void DrawVisualsPage()
+    {
+        BeginCard("ENEMY ESP", "Show enemy skeletons and selected details.");
+        enemyEsp = DrawFeatureToggle(enemyEsp, "ENEMY ESP");
+        if (enemyEsp)
+        {
+            GUILayout.BeginHorizontal();
+            espBones = DrawFeatureToggle(espBones, "BONES");
+            espBoxes = DrawFeatureToggle(espBoxes, "BOXES");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            espNames = DrawFeatureToggle(espNames, "NAMES");
+            espHealth = DrawFeatureToggle(espHealth, "HEALTH");
+            espDistance = DrawFeatureToggle(espDistance, "DISTANCE");
+            GUILayout.EndHorizontal();
+            DrawSliderRow("ESP RANGE", ref espMaxDistance, 30f, 200f, "m");
+        }
+        EndCard();
+
+        BeginCard("LOOTABLE ESP", "Choose which world loot markers to display.");
+        lootEsp = DrawFeatureToggle(lootEsp, "LOOTABLE ESP");
+        if (lootEsp)
+        {
+            GUILayout.BeginHorizontal();
+            lootStorage = DrawFeatureToggle(lootStorage, "CHESTS");
+            lootCorpses = DrawFeatureToggle(lootCorpses, "CORPSES");
+            lootContainers = DrawFeatureToggle(lootContainers, "CONTAINERS");
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            lootTableDrops = DrawFeatureToggle(lootTableDrops, "LOOT DROPS");
+            lootItemDrops = DrawFeatureToggle(lootItemDrops, "SINGLE ITEMS");
+            lootMarkers = DrawFeatureToggle(lootMarkers, "WORLD MARKERS");
+            GUILayout.EndHorizontal();
+        }
+        EndCard();
+    }
+
+    private void DrawProgressPage()
+    {
+        BeginCard("UNLOCKS + CRAFTING", "Progression shortcuts for the current game session.");
+        if (GUILayout.Button("UNLOCK ALL DEMO SKILLS", GUILayout.Height(38)))
+            UnlockAllSkills();
+        if (GUILayout.Button("UNLOCK ALL CRAFTING RECIPES", GUILayout.Height(38)))
+            UnlockAllCraftingRecipes();
+        freeCraftingMaterials = DrawFeatureToggle(freeCraftingMaterials, "CRAFT WITHOUT MATERIALS");
+        if (GUILayout.Button("MAX BUILT CAMP UPGRADES", GUILayout.Height(38)))
+            MaxCampConstruction();
+        EndCard();
+
+        BeginCard("EXPERIENCE", "Current XP: " + (Stash.SkillState == null ? "—" : Stash.SkillState.Experience.ToString()));
+        GUILayout.BeginHorizontal();
+        xpText = GUILayout.TextField(xpText, GUILayout.Width(110), GUILayout.Height(34));
+        if (GUILayout.Button("ADD XP", GUILayout.Height(34)))
+            AddExperience();
+        GUILayout.EndHorizontal();
+        EndCard();
+
+        BeginCard("TRADER REPUTATION", "Select a trader and set their reputation.");
+        GUILayout.BeginHorizontal();
+        if (contacts.Count > 0)
+        {
+            if (GUILayout.Button("‹", GUILayout.Width(42), GUILayout.Height(34)))
+                contactIndex = (contactIndex - 1 + contacts.Count) % contacts.Count;
+            GUILayout.Label(ContactName(contacts[contactIndex]), GUILayout.ExpandWidth(true));
+            if (GUILayout.Button("›", GUILayout.Width(42), GUILayout.Height(34)))
+                contactIndex = (contactIndex + 1) % contacts.Count;
+            reputationText = GUILayout.TextField(reputationText, GUILayout.Width(94), GUILayout.Height(34));
+            if (GUILayout.Button("SET", GUILayout.Width(66), GUILayout.Height(34)))
+                SetReputation();
+        }
+        else
+            GUILayout.Label("No traders loaded yet.", hintStyle);
+        GUILayout.EndHorizontal();
+        EndCard();
+
+        showQuickActions = DrawFeatureToggle(showQuickActions, "SHOW QUICK PRESETS");
+        if (showQuickActions)
+        {
+            BeginCard("XP PRESETS", "Choose and apply an XP amount.");
+            GUILayout.BeginHorizontal();
+            foreach (int amount in XpPresets)
+                if (GUILayout.Button("+" + amount.ToString(CultureInfo.InvariantCulture), GUILayout.Height(34)))
+                {
+                    xpText = amount.ToString(CultureInfo.InvariantCulture);
+                    AddExperience();
+                }
+            if (GUILayout.Button("REFILL VITALS", GUILayout.Height(34)))
+                RefillVitalsNow();
+            GUILayout.EndHorizontal();
+            EndCard();
+
+            BeginCard("REPUTATION PRESETS", "Apply to the selected trader.");
+            GUILayout.BeginHorizontal();
+            foreach (int reputation in ReputationPresets)
+                if (GUILayout.Button(reputation.ToString(CultureInfo.InvariantCulture), GUILayout.Height(34)))
+                    SetReputationPreset(reputation);
+            GUILayout.EndHorizontal();
+            EndCard();
+        }
+    }
+
+    private void DrawStashPage()
+    {
+        BeginCard("STASH TOOLKIT", "Select an item to adjust its rarity or rename a weapon.");
+        DrawStashTools();
+        EndCard();
+    }
+
+    private void DrawCategoryButton(int category, string label)
+    {
+        if (DrawStyledButton(label, itemCategory == category))
+        {
+            itemCategory = category;
+            scroll = Vector2.zero;
+        }
+    }
+
+    private bool DrawFeatureToggle(bool enabled, string label)
+    {
+        string caption = (enabled ? "ON  ·  " : "OFF ·  ") + label;
+        return DrawStyledButton(caption, enabled) ? !enabled : enabled;
+    }
+
+    private bool DrawStyledButton(string label, bool highlighted)
+    {
+        GUIStyle style = neonSkin.button;
+        Texture2D normalBackground = style.normal.background;
+        Texture2D hoverBackground = style.hover.background;
+        Texture2D activeBackground = style.active.background;
+        Color normalText = style.normal.textColor;
+        Color hoverText = style.hover.textColor;
+        Color activeText = style.active.textColor;
+        try
+        {
+            style.normal.background = highlighted ? buttonActiveTexture : buttonTexture;
+            style.hover.background = highlighted ? buttonActiveTexture : buttonHoverTexture;
+            style.active.background = buttonActiveTexture;
+            style.normal.textColor = highlighted ? accentColor : textColor;
+            style.hover.textColor = Color.Lerp(accentColor, Color.white, 0.3f);
+            style.active.textColor = Color.white;
+            return GUILayout.Button(label, GUILayout.Height(36));
+        }
+        finally
+        {
+            style.normal.background = normalBackground;
+            style.hover.background = hoverBackground;
+            style.active.background = activeBackground;
+            style.normal.textColor = normalText;
+            style.hover.textColor = hoverText;
+            style.active.textColor = activeText;
+        }
+    }
+
+    private void DrawSliderRow(string label, ref float value, float minimum, float maximum, string unit)
+    {
+        GUILayout.BeginHorizontal("box");
+        GUILayout.Label(label, hintStyle, GUILayout.Width(90));
+        value = GUILayout.HorizontalSlider(value, minimum, maximum);
+        GUILayout.Label($"{value:0}{unit}", statusStyle, GUILayout.Width(50));
+        GUILayout.EndHorizontal();
+    }
+
+    private void BeginCard(string title, string subtitle)
+    {
+        GUILayout.Label(title);
+        if (!string.IsNullOrEmpty(subtitle))
+            GUILayout.Label(subtitle);
+    }
+
+    private static void EndCard()
+    {
     }
     private void DrawStashTools()
     {
@@ -1026,6 +1698,29 @@ public sealed class SpawnMenu : MonoBehaviour
         }
     }
 
+    private void UnlockAllCraftingRecipes()
+    {
+        try
+        {
+            AllCraftingRecipesUnlocked = true;
+            int recipeCount = 0;
+            foreach (ItemTemplate template in Resources.FindObjectsOfTypeAll<ItemTemplate>())
+                if (template != null && template.Recipes != null)
+                    recipeCount += template.Recipes.Length;
+            foreach (RecipeUISelector selector in Resources.FindObjectsOfTypeAll<RecipeUISelector>())
+            {
+                if (selector != null && selector.gameObject.activeInHierarchy)
+                    selector.Refresh();
+            }
+            status = $"Unlocked all {recipeCount} loaded crafting recipes.";
+        }
+        catch (Exception ex)
+        {
+            status = "Could not refresh crafting recipes. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
+    }
+
     private static string DisplayName(IItem item)
     {
         IRenameable renameable = item == null ? null : item.TryCast<IRenameable>();
@@ -1177,6 +1872,43 @@ public sealed class SpawnMenu : MonoBehaviour
                 staleEnemyIds.Add(id);
         foreach (int id in staleEnemyIds)
             enemyEspCache.Remove(id);
+    }
+
+    private void ApplyKillAura()
+    {
+        try
+        {
+            Vector3 origin = Camera.main == null ? Vector3.zero : Camera.main.transform.position;
+            if (Camera.main == null)
+                return;
+
+            float radiusSquared = killAuraRange * killAuraRange;
+            foreach (EnemyEspTarget target in enemyEspTargets)
+            {
+                Pawn pawn = target.Pawn;
+                if (pawn == null || !pawn.IsAlive || !pawn.gameObject.activeInHierarchy || pawn.isLocalPlayer)
+                    continue;
+
+                Vector3 offset = pawn.transform.position - origin;
+                if (offset.sqrMagnitude > radiusSquared)
+                    continue;
+
+                PawnVitalController vital = target.Vital;
+                if (vital == null)
+                {
+                    vital = pawn.GetComponent<PawnVitalController>();
+                    target.Vital = vital;
+                }
+                if (vital != null && vital.CurrentHealth01 > 0f)
+                    vital.Kill(new LocalizedString());
+            }
+        }
+        catch (Exception ex)
+        {
+            killAura = false;
+            status = "Kill aura stopped after an error. See BepInEx/LogOutput.log.";
+            PluginLog(ex);
+        }
     }
 
     private void RefreshLootCategory()
@@ -1415,6 +2147,108 @@ internal static class NoFallDamagePatch
     {
         if (SpawnMenu.NoFallDamageEnabled)
             __result = 0f;
+    }
+}
+
+[HarmonyPatch(typeof(CraftingRequirements), nameof(CraftingRequirements.GetReagents))]
+internal static class FreeCraftingReagentsPatch
+{
+    private static bool Prefix(ref Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<ItemTemplate, int>> __result)
+    {
+        if (!SpawnMenu.FreeCraftingMaterialsEnabled)
+            return true;
+        __result = new Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<ItemTemplate, int>>();
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(CraftingRequirements), nameof(CraftingRequirements.GetReagentsWithPigments))]
+internal static class FreeCraftingPigmentsPatch
+{
+    private static bool Prefix(ref Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<ItemTemplate, int>> __result)
+    {
+        if (!SpawnMenu.FreeCraftingMaterialsEnabled)
+            return true;
+        __result = new Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<ItemTemplate, int>>();
+        return false;
+    }
+}
+
+[HarmonyPatch]
+internal static class FreeCraftingMaterialAvailabilityPatch
+{
+    private static MethodBase TargetMethod() => AccessTools.Method(typeof(RecipeUIDisplay), nameof(RecipeUIDisplay.HasReagents), new[] { typeof(CustomizationMaterial) });
+
+    private static bool Prefix(ref bool __result)
+    {
+        if (!SpawnMenu.FreeCraftingMaterialsEnabled)
+            return true;
+        __result = true;
+        return false;
+    }
+}
+
+[HarmonyPatch]
+internal static class FreeCraftingPatternAvailabilityPatch
+{
+    private static MethodBase TargetMethod() => AccessTools.Method(typeof(RecipeUIDisplay), nameof(RecipeUIDisplay.HasReagents), new[] { typeof(CustomizationPattern) });
+
+    private static bool Prefix(ref bool __result)
+    {
+        if (!SpawnMenu.FreeCraftingMaterialsEnabled)
+            return true;
+        __result = true;
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(CraftingRequirements), nameof(CraftingRequirements.CanCraft))]
+internal static class FreeCraftingRequirementsPatch
+{
+    private static void Postfix(ref bool __result)
+    {
+        if (SpawnMenu.FreeCraftingMaterialsEnabled)
+            __result = true;
+    }
+}
+
+[HarmonyPatch(typeof(RecipeUIDisplay), nameof(RecipeUIDisplay.CanCraftSelection))]
+internal static class FreeCraftingSelectionPatch
+{
+    private static bool Prefix(ref bool __result)
+    {
+        if (!SpawnMenu.FreeCraftingMaterialsEnabled)
+            return true;
+        __result = true;
+        return false;
+    }
+}
+
+[HarmonyPatch]
+internal static class FreeCraftingRequiredReagentsPatch
+{
+    private static IEnumerable<MethodBase> TargetMethods()
+    {
+        yield return AccessTools.Method(typeof(RecipeUIDisplay), nameof(RecipeUIDisplay.GetRequiredReagents), Type.EmptyTypes);
+        yield return AccessTools.Method(typeof(RecipeUIDisplay), nameof(RecipeUIDisplay.GetRequiredReagents), new[] { typeof(CustomizationMaterial), typeof(CustomizationPattern) });
+    }
+
+    private static bool Prefix(ref Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<ItemTemplate, int>> __result)
+    {
+        if (!SpawnMenu.FreeCraftingMaterialsEnabled)
+            return true;
+        __result = new Il2CppSystem.Collections.Generic.List<Il2CppSystem.ValueTuple<ItemTemplate, int>>();
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(Recipe), nameof(Recipe.IsUnlocked), MethodType.Getter)]
+internal static class AllCraftingRecipesUnlockedPatch
+{
+    private static void Postfix(ref bool __result)
+    {
+        if (SpawnMenu.AllCraftingRecipesUnlocked)
+            __result = true;
     }
 }
 [HarmonyPatch(typeof(Item), "get_Rarity")]
